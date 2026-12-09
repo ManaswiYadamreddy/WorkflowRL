@@ -59,6 +59,7 @@ again continues from the last finished iteration. --max-hours stops cleanly befo
 """
 
 import argparse
+import functools
 import json
 import math
 import random
@@ -142,10 +143,18 @@ def episode_tools(ep) -> list[dict]:
     return openai_tools(honeypots="honeypots" in str(getattr(ep, "messy", "")).split("+"))
 
 
-def default_reward_fn(ep) -> float:
+def reward_config_from_args(args):
+    """The RewardConfig for this run: reward.py's defaults, except the knobs exposed as CLI flags.
+    Only `unfinished` is a flag (--unfinished-penalty, added after GRPO learned to stall: see the decision log)."""
+    from workflowrl.training.reward import RewardConfig
+
+    return RewardConfig(unfinished=args.unfinished_penalty)
+
+
+def default_reward_fn(ep, config=None) -> float:
     from workflowrl.training.reward import RewardConfig, compute_reward
 
-    return float(compute_reward(grade_from_episode(ep), ep.stop_reason, RewardConfig()))
+    return float(compute_reward(grade_from_episode(ep), ep.stop_reason, config or RewardConfig()))
 
 
 @dataclass
@@ -375,6 +384,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="what to do with trajectories longer than --max-len")
     p.add_argument("--lora-r", type=int, default=16, help="only for a fresh LoRA (no --init-adapter)")
     p.add_argument("--lora-alpha", type=int, default=32)
+    # reward (the terms and their meaning: training/reward.py)
+    p.add_argument("--unfinished-penalty", type=float, default=0.0,
+                   help="reward added when an episode ends WITHOUT finish_task (RewardConfig.unfinished). "
+                        "0.0 = reward.py's default; negative (e.g. -0.5) makes stalling worse than an honest failure")
     # rollouts
     p.add_argument("--temperature", type=float, default=1.0)
     p.add_argument("--max-tokens", type=int, default=2048, help="per model call")
@@ -423,6 +436,9 @@ def run(args) -> int:
     tag = f"grpo_{args.run_name}"
     messy = MessyConfig(paginate=args.paginate, tool_errors=args.tool_errors, distractors=args.distractors,
                         honeypots=args.honeypots)
+    reward_config = reward_config_from_args(args)
+    reward_fn = functools.partial(default_reward_fn, config=reward_config)
+    print(reward_config.describe())  # every run log says exactly which reward it trained on
 
     # ---- model: policy adapter (+ frozen reference adapter when starting from SFT) ----
     device = modeling.pick_device(args.device)
@@ -435,7 +451,8 @@ def run(args) -> int:
             model = modeling.load_lora(base, args.init_adapter, trainable=True)
         else:
             model = modeling.add_new_lora(base, args.lora_r, args.lora_alpha, dropout=0.0)
-        write_run_config(out, args, {"device": device, "messy": messy.name()})
+        write_run_config(out, args, {"device": device, "messy": messy.name(),
+                                     "reward": reward_config.describe()})
     else:
         print(f"Resuming {out} from iteration {state.iteration}")
         model = modeling.load_lora(base, adapters_dir / f"iter_{state.iteration:05d}", trainable=True)
@@ -489,7 +506,7 @@ def run(args) -> int:
                                       temperature=args.temperature, max_tokens=args.max_tokens, seed=args.seed)
 
         rollouts, errors = collect_rollouts(batch, args.group_size, make_policy, world_cache, messy,
-                                            args.max_steps, it, args.concurrency, default_reward_fn)
+                                            args.max_steps, it, args.concurrency, reward_fn)
         t_rollout = time.time() - t0
 
         # 2. advantages per group

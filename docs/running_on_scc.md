@@ -200,3 +200,27 @@ tail -f logs/overnight.log        # Ctrl-C stops only the tail
 
   Rerunning the same command resumes (done markers, resumable evals and GRPO). The MPS daemon is left running;
   it ends with the session.
+
+## Serving numbers (Phase 3): latency, throughput, cost per 1K tasks
+
+`scripts/jobs/serving.sh` (1 GPU, ~30 min on an H200) starts one vLLM server with the base model **and** the
+`$CKPT/sft_full_s0` adapter, runs the first `N_TASKS` (default 30) Tier A tasks through the normal harness
+(clean worlds, k=1, temperature 0.7) and times them: base at concurrency 1 and 32, `sft_full_s0` at 1, 8 and 32.
+Then `python -m workflowrl.serving.bench` writes `$RUNS_DIR/serving/serving.md` (tables + "how to read this") and
+`serving.json`.
+
+```bash
+qsub -P cs599bg -l gpus=1 -l gpu_c=8.0 -l h_rt=01:30:00 -v DATA=data/fast2,CKPT=checkpoints/fast2,RUNS_DIR=runs/fast2 scripts/jobs/serving.sh
+# or inside an interactive GPU session:
+DATA=data/fast2 CKPT=checkpoints/fast2 RUNS_DIR=runs/fast2 bash scripts/jobs/serving.sh
+```
+
+- **Measured:** per-call latency p50/p90/p99, tokens in/out per call, episode time, the share of an episode spent
+  in the model (vs our tools and grader), episodes/min, calls/s, output tokens/s, and (from vLLM's `/metrics`, if
+  readable) queue / prefill / decode / TTFT / inter-token means and the prefix-cache hit rate.
+- **Assumed:** the price. `GPU_HOUR_USD` (default 2.50) is a parameter, not a quote; cost per 1K tasks =
+  GPU-seconds per episode at the fastest concurrency x 1000 / 3600 x that price.
+- The episodes go to `$RUNS_DIR/serving/serving_*`, **not** `$RUNS_DIR/openai_*`, so they never show up in the
+  evaluation report. Their pass^1 is only for "cost per solved task" and is noisy (30 episodes).
+- Rerunning skips finished measurements (`measure.json` exists) and redoes an interrupted one from scratch.
+  `N_TASKS=15` halves the time; `BASE_CONCURRENCIES` / `SFT_CONCURRENCIES` / `ADAPTER` change what is measured.

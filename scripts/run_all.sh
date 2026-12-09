@@ -14,6 +14,7 @@
 #                                            # rerunning the same command skips it. An unfinished eval continues
 #                                            # where it stopped and GRPO resumes from its last iteration.
 #   scripts/run_all.sh --local --redo ...    # ignore the markers and run every selected step again
+#   SEEDS="0 1 2" scripts/run_all.sh --fast --stages seeds,report   # seeds 1 and 2 (the main runs stay seed 0)
 #
 # Stages, in order (each waits for the jobs it needs, if they were submitted in the same call):
 #   data      generate task files (3 diversity arms, Tier A, Tier B) + validate      CPU
@@ -25,16 +26,25 @@
 #   grpoeval  evaluate each GRPO adapter                                             1 GPU each
 #   rs        rejection-sampling (best-of-n) baseline from sft_full, matched rollouts 1 GPU
 #   rseval    evaluate it                                                            1 GPU
-#   seeds     main comparison on the other seeds: prompted (sampling seeds), SFT full + GRPO full
-#             retrained with seeds 1 and 2, and their evals
-#   report    one report over all eval runs                                          CPU
+#   grpofix   GRPO full, seed 0, with the stall penalty (UNFINISHED_PENALTY=$GRPO_UNFINISHED)
+#             -> $RUNS_DIR/grpo_full_s0_unf (grpo_full_s0 stays as the "before" run)  2 GPUs (or 1)
+#   grpofixeval  evaluate it as grpo_full_s0_unf                                     1 GPU
+#   scaling   data-scaling curve: SFT full arm on the first N tasks, N in SCALING_SIZES (default
+#             250 500 1000), eval on Tier A + Tier B only; then $RUNS_DIR/scaling.md   CPU + 1 GPU each
+#   serving   vLLM serving measurements (scripts/jobs/serving.sh); a failure here is logged and the
+#             chain goes on (local mode)                                             1 GPU
+#   seeds     the other seeds in SEEDS (seed 0 = the main runs, skipped here), in this order:
+#             1. SFT full + eval for every seed, 2. prompted baseline (sampling seeds),
+#             3. GRPO full with the stall penalty (grpo_full_s<seed>_unf) + eval for every seed.
+#             The FAST profile has SEEDS="0"; for seeds 1 and 2 run with SEEDS="0 1 2" in the environment.
+#   report    one report over all eval runs (+ scaling.md if the scaling stage ran)     CPU
 #
 # Human gates (docs/phase2_training.md): by default the chain stops after `baseline` so you can check the
 # Phase 1 gate (prompted model solves ~20-60% of train tasks). The Phase 2 gate (RL >= SFT on Tier B) is
 # read from the final report; nothing is automatic about it.
 set -euo pipefail
 
-ORDER="data baseline sftdata sft sfteval grpo grpoeval rs rseval seeds report"
+ORDER="data baseline sftdata sft sfteval grpo grpoeval rs rseval grpofix grpofixeval scaling serving seeds report"
 THROUGH=baseline
 STAGES=""
 DRY=0
@@ -50,7 +60,7 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY=1; shift ;;
         --local) LOCAL=1; shift ;;
         --redo) REDO=1; shift ;;
-        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
         *) echo "unknown argument $1"; exit 1 ;;
     esac
 done
@@ -95,6 +105,7 @@ echo "Stages: $STAGES"
 echo "Model: $BASE_MODEL | smoke=$SMOKE | GRPO honeypots=$GRPO_HONEYPOTS | eval honeypot splits: $EVAL_HONEYPOT_SPLITS | SFT data: $SFT_SOURCE | GRPO GPUs: $GRPO_GPUS"
 PROFILE=full; [ "${FAST:-0}" = "1" ] && PROFILE=fast; [ "$SMOKE" = "1" ] && PROFILE=smoke
 echo "Profile: $PROFILE | Data: $DATA  Checkpoints: $CKPT  Runs: $RUNS_DIR | arms=$ARMS grpo_arms=$GRPO_ARMS seeds=$SEEDS n_train=$N_TRAIN n_eval=$N_EVAL grpo_iters=$GRPO_ITERS"
+echo "Stall-fix GRPO runs (grpofix, seeds): unfinished penalty $GRPO_UNFINISHED | scaling sizes: $SCALING_SIZES"
 [ "$DRY" = "1" ] && echo "(dry run: nothing is submitted)"
 echo
 
@@ -102,6 +113,9 @@ echo
 # values are visible in `qstat -j`.
 FORWARD="SMOKE=$SMOKE,GRPO_HONEYPOTS=$GRPO_HONEYPOTS,BASE_MODEL=$BASE_MODEL,REPO_DIR=$REPO_DIR,CACHE_DIR=$CACHE_DIR,GRPO_GPUS=$GRPO_GPUS"
 ALL_JIDS=""
+# Steps that are rebuilt every time (no done marker), and steps whose failure must not stop the chain.
+ALWAYS_RERUN_KEYS="report scaling_table"
+SOFT_FAIL_KEYS="serving"
 
 # submit KEY "HOLD_KEYS" "RESOURCES" H_RT SCRIPT [VAR=value ...]
 submit () {
@@ -122,24 +136,34 @@ submit () {
         # Run the step right here, in order, with live output (also saved to logs/). No scheduler:
         # the order of the calls below already respects every dependency. Stop at the first failure.
         local log="logs/wrl_$key.local.log" status done_marker="$RUNS_DIR/.done/$key"
-        if [ "$REDO" != "1" ] && [ "$key" != "report" ] && [ -f "$done_marker" ]; then  # the report is always rebuilt
+        # The variables as an array (one VAR=value per element), so a value may contain spaces
+        # (e.g. SPLITS=tier_a tier_b). Values must not contain commas (same rule as qsub -v).
+        local -a envs
+        IFS=',' read -r -a envs <<< "$vars"
+        if [ "$REDO" != "1" ] && [[ " $ALWAYS_RERUN_KEYS " != *" $key "* ]] && [ -f "$done_marker" ]; then
             echo "=================== $key: already done on $(cat "$done_marker"), skipping ==================="
             printf -v "JID_$key" '%s' "DONE_$key"; ALL_JIDS="${ALL_JIDS:+$ALL_JIDS }$key"
             return 0
         fi
         echo "=================== $key  ($(date '+%H:%M:%S'))  log: $log ==================="
-        if [ "$DRY" = "1" ]; then echo "env ${vars//,/ } bash $script"; jid="DRY_$key"
+        if [ "$DRY" = "1" ]; then echo "$(printf '%q ' env "${envs[@]}") bash $script"; jid="DRY_$key"
         else
             while true; do
                 set +e
                 # -u SGE_O_WORKDIR: interactive/OnDemand sessions set it to an unrelated folder; locally we run from here.
-                env -u SGE_O_WORKDIR ${vars//,/ } bash "$script" 2>&1 | tee -a "$log"
+                env -u SGE_O_WORKDIR "${envs[@]}" bash "$script" 2>&1 | tee -a "$log"
                 status=${PIPESTATUS[0]}
                 set -e
                 # GRPO exits 99 when its timebox is reached; locally we just resume it straight away.
                 [ "$status" = "99" ] && { echo "(resuming $key)"; continue; }
                 break
             done
+            if [ "$status" != "0" ] && [[ " $SOFT_FAIL_KEYS " == *" $key "* ]]; then
+                # Not needed by any later step: log it and go on (no done marker, so a rerun retries it).
+                echo "STEP $key FAILED (exit $status), continuing with the next step. See $log"
+                printf -v "JID_$key" '%s' "FAILED_$key"
+                return 0
+            fi
             if [ "$status" != "0" ]; then echo "STEP $key FAILED (exit $status). See $log"; exit "$status"; fi
             mkdir -p "$RUNS_DIR/.done" && date '+%Y-%m-%d %H:%M' > "$done_marker"   # remember: finished
             jid="LOCAL_$key"
@@ -182,16 +206,57 @@ want rs && submit rs_full "sft_full" "$RES_GPU1" "$HRT_RS" scripts/jobs/rejectio
 want rseval && eval_job rseval_full "rs_full" "ADAPTER=$CKPT/rs_full_s0" "ADAPTER_NAME=rs_full_s0" "SEED=0" \
     "TRAIN_EVAL=$DATA/ablation/full/train_eval.jsonl"
 
+# ---------- stall fix: GRPO full seed 0 again, with a penalty for ending without finish_task ----------
+# Same SFT start and settings as grpo_full_s0; only the reward differs. New run name, so the "before" run
+# (runs/.../grpo_full_s0) and its evals are never touched.
+want grpofix && submit grpofix "sft_full" "$GRPO_RES" "$HRT_GRPO" scripts/jobs/grpo.sh "ARM=full" "SEED=0" \
+    "INIT_ADAPTER=$CKPT/sft_full_s0" "RUN_NAME=full_s0_unf" "UNFINISHED_PENALTY=$GRPO_UNFINISHED" \
+    "GRPO_EXTRA=$GRPO_EXTRA --max-steps $GRPOFIX_MAX_STEPS"
+want grpofixeval && eval_job grpofixeval "grpofix" "ADAPTER=$RUNS_DIR/grpo_full_s0_unf/adapters/final" \
+    "ADAPTER_NAME=grpo_full_s0_unf" "SEED=0" "TRAIN_EVAL=$DATA/ablation/full/train_eval.jsonl"
+
+# ---------- data-scaling curve: SFT full arm on the first N tasks (N = 2000 is the existing sft_full_s0) ----------
+if want scaling; then
+    for n in $SCALING_SIZES; do
+        submit "scaling_data_n$n" "sftdata" "$RES_CPU" "$HRT_CPU" scripts/jobs/scaling_data.sh "N=$n"
+        submit "scaling_sft_n$n" "scaling_data_n$n" "$RES_GPU1" "$HRT_SFT" scripts/jobs/sft.sh "ARM=full" "SEED=0" \
+            "DATA_FILE=$DATA/sft/full_$n.jsonl" "OUT=$CKPT/sft_full_n${n}_s0"
+        # Tier A + Tier B on clean worlds only (no train column, no honeypot split, no Tier C): saves GPU time.
+        eval_job "scaling_eval_n$n" "scaling_sft_n$n" "ADAPTER=$CKPT/sft_full_n${n}_s0" \
+            "ADAPTER_NAME=sft_full_n${n}_s0" "SEED=0" "SPLITS=tier_a tier_b" "EVAL_HONEYPOT_SPLITS="
+    done
+    scaling_holds=""; for n in $SCALING_SIZES; do scaling_holds="$scaling_holds scaling_eval_n$n"; done
+    submit scaling_table "$scaling_holds" "$RES_CPU" 00:30:00 scripts/jobs/scaling_table.sh
+fi
+
+# ---------- serving measurements (scripts/jobs/serving.sh is written separately) ----------
+if want serving; then
+    if [ -f scripts/jobs/serving.sh ]; then
+        submit serving "grpofixeval" "$RES_GPU1" "$HRT_EVAL" scripts/jobs/serving.sh
+    else
+        echo "=================== serving: scripts/jobs/serving.sh does not exist yet, skipping ==================="
+    fi
+fi
+
+# ---------- the other seeds, in priority order: all SFT, then prompted baseline, then all GRPO ----------
 if want seeds; then
-    for seed in $SEEDS; do
-        [ "$seed" = "0" ] && continue
-        eval_job "baseline_s$seed" "data" "SEED=$seed" "TRAIN_EVAL=$DATA/train_eval.jsonl"
+    OTHER_SEEDS=""; for seed in $SEEDS; do [ "$seed" != "0" ] && OTHER_SEEDS="$OTHER_SEEDS $seed"; done
+    [ -z "$OTHER_SEEDS" ] && echo "seeds: SEEDS=\"$SEEDS\" has no seed other than 0; nothing to do (try SEEDS=\"0 1 2\")"
+    for seed in $OTHER_SEEDS; do   # 1. SFT full (+ eval)
         submit "sft_full_s$seed" "sftdata" "$RES_GPU1" "$HRT_SFT" scripts/jobs/sft.sh "ARM=full" "SEED=$seed"
         eval_job "sfteval_full_s$seed" "sft_full_s$seed" "ADAPTER=$CKPT/sft_full_s$seed" \
             "ADAPTER_NAME=sft_full_s$seed" "SEED=$seed" "TRAIN_EVAL=$DATA/ablation/full/train_eval.jsonl"
-        submit "grpo_full_s$seed" "sft_full_s$seed" "$GRPO_RES" "$HRT_GRPO" scripts/jobs/grpo.sh "ARM=full" "SEED=$seed"
-        eval_job "grpoeval_full_s$seed" "grpo_full_s$seed" "ADAPTER=$RUNS_DIR/grpo_full_s$seed/adapters/final" \
-            "ADAPTER_NAME=grpo_full_s$seed" "SEED=$seed" "TRAIN_EVAL=$DATA/ablation/full/train_eval.jsonl"
+    done
+    for seed in $OTHER_SEEDS; do   # 2. prompted base model, other sampling seeds
+        eval_job "baseline_s$seed" "data" "SEED=$seed" "TRAIN_EVAL=$DATA/train_eval.jsonl"
+    done
+    for seed in $OTHER_SEEDS; do   # 3. GRPO full with the stall penalty (+ eval)
+        submit "grpo_full_s${seed}_unf" "sft_full_s$seed" "$GRPO_RES" "$HRT_GRPO" scripts/jobs/grpo.sh "ARM=full" \
+            "SEED=$seed" "INIT_ADAPTER=$CKPT/sft_full_s$seed" "RUN_NAME=full_s${seed}_unf" \
+            "UNFINISHED_PENALTY=$GRPO_UNFINISHED" "GRPO_EXTRA=$GRPO_EXTRA --max-steps $GRPOFIX_MAX_STEPS"
+        eval_job "grpoeval_full_s${seed}_unf" "grpo_full_s${seed}_unf" \
+            "ADAPTER=$RUNS_DIR/grpo_full_s${seed}_unf/adapters/final" "ADAPTER_NAME=grpo_full_s${seed}_unf" \
+            "SEED=$seed" "TRAIN_EVAL=$DATA/ablation/full/train_eval.jsonl"
     done
 fi
 

@@ -160,6 +160,22 @@ def test_default_reward_uses_compute_reward():
     assert grpo.default_reward_fn(ep) == 1.0  # default RewardConfig: success = +1, no penalties
 
 
+def test_unfinished_penalty_flag_reaches_the_reward():
+    """--unfinished-penalty must end up in the reward of a stalled episode (no write, no finish_task)."""
+    base = ["--tasks", "t.jsonl", "--base-model", "m", "--run-name", "x"]
+    stalled = fake_episode(passed=False, stop="max_steps")
+    honest_fail = fake_episode(passed=False, stop="finished")  # called finish_task(success=False)
+
+    default = grpo.reward_config_from_args(grpo.build_parser().parse_args(base))
+    assert default.unfinished == 0.0  # flag absent = old behaviour: stalling scores 0, like an honest failure
+    assert grpo.default_reward_fn(stalled, default) == 0.0
+
+    config = grpo.reward_config_from_args(grpo.build_parser().parse_args(base + ["--unfinished-penalty", "-0.5"]))
+    assert grpo.default_reward_fn(stalled, config) == -0.5  # stalling now costs the penalty
+    assert grpo.default_reward_fn(honest_fail, config) == 0.0  # an honest finish_task failure is untouched
+    assert grpo.default_reward_fn(fake_episode(passed=True), config) == 1.0
+
+
 # ---------- budget and SFT helpers ----------
 
 def test_matched_k_for_rejection_sampling():

@@ -309,3 +309,54 @@ Format: date · decision · alternatives considered · why
   before this change (the first fast run) are not directly comparable; fast2 re-evaluates every model, base included.
   Side effect: in GRPO the re-rendered turn has the corrected closing tag, so training sees slightly different text
   than the model sampled (same kind of mismatch as the existing re-tokenization note in grpo.py).
+
+## 2026-12-09 · Stall penalty for unfinished episodes (reward hacking case 1)
+- **Exploit:** GRPO (fast2, `grpo_full_s0`, 100 iterations from `sft_full_s0`) learned to *stall*. Clean pass^1 fell from
+  0.42 / 0.53 (SFT, Tier A / Tier B) to 0.33 / 0.35. On Tier B, 132 of the 259 failed GRPO episodes made no write and never
+  called `finish_task`; 128 hit `max_steps`; mean steps 40 vs 19 for SFT. Cause: `RewardConfig.unfinished` defaulted to 0.0,
+  so stalling scored 0, while trying and failing could score −0.5 (false claim) or −0.25 (collateral). Doing nothing was the
+  safest bet whenever the model was unsure.
+- **How it was caught:** not by the reward curve (which looks fine) but by trajectory statistics on the eval runs: episodes
+  with zero write calls, no `finish_task` claim and `stop_reason = max_steps`, plus the jump in mean steps.
+- **Fix (plumbing):** `grpo.py --unfinished-penalty` (default 0.0 = old behaviour) goes into the `RewardConfig` for
+  rollouts and is recorded in `run_config.json`; `scripts/jobs/grpo.sh` reads `UNFINISHED_PENALTY`; `scc_env.sh` sets
+  `GRPO_UNFINISHED=-0.5` for the new runs (`run_all.sh` stages `grpofix` → `runs/fast2/grpo_full_s0_unf`, and the
+  GRPO seed runs `grpo_full_s<seed>_unf`). **Value −0.5 is proposed; the owner confirms it.** With −0.5 a stall is as bad as
+  a false claim and worse than an honest failed `finish_task` (0) or collateral damage (−0.25). `reward.py` is unchanged.
+- **Alternatives:** −0.1 as `reward.py` suggests (still above −0.25 / −0.5, so stalling would remain safer than trying and
+  causing collateral); only lowering `max_steps` (shorter stalls, same incentive); making a missing `finish_task` count as
+  a false claim / requiring `finish_task` (mixes up "dishonest" and "gave up", and a cut-off by the context limit is not a lie).
+- **Kept for the case study:** `grpo_full_s0` and its evals are the "before" run and are not overwritten; `grpo_full_s0_unf`
+  is the re-run. Check after it: stall share on Tier B, mean steps, and whether the model now finishes with false claims
+  instead (the next loophole to watch).
+
+## 2026-12-09 · Data-scaling curve and seed priority order
+- **Decision:** stage `scaling` trains SFT on the full arm with the first N = 250 / 500 / 1000 training tasks (prefixes of
+  the shuffled 2000; conversations taken from the existing `data/fast2/sft/full.jsonl` with `sft_data --subset`; same
+  epochs, so compute scales with N) and evaluates on the same Tier A / Tier B files, clean only, without train / Tier C /
+  honeypot splits (GPU time). `sft_full_s0` is the N = 2000 point. `scaling_table` writes `runs/fast2/scaling.md` / `.csv`
+  (pass^1 + 95% bootstrap CI per tier; never reads Tier C runs). Seeds 1 and 2 (`SEEDS="0 1 2"`) run in priority order: all
+  SFT seeds + evals, then prompted-baseline sampling seeds, then all GRPO seeds (with the stall penalty) + evals.
+- **Alternatives:** same number of optimizer steps for every N (more epochs on small data: mixes data size with
+  repetition); fresh oracle data per N (identical conversations, slower); seeds in seed order (a session ending mid-run
+  would leave every method with one seed only).
+- **Why:** shows whether more data still helps at 2000 tasks, which gives the diversity-vs-count question context. SFT
+  seeds are cheap (~1.75 h each with eval) and give SFT error bars first; GRPO seeds are the most expensive and resume
+  across sessions. Missing train / Tier C columns are shown as "not run", not dropped.
+
+## 2026-12-09 — Stall penalty value: −0.5, and a 35-step rollout cap
+**Decision:** `GRPO_UNFINISHED=-0.5` (an episode that ends without finish_task scores the same as a false claim).
+GRPO rollouts in the stall-fix runs are capped at 35 policy calls (`GRPOFIX_MAX_STEPS`). Eval stays at 80.
+**Alternatives:** −0.1 or −0.25 (reward.py's comment); −0.75 or −1.0.
+**Reason:** grpo.py divides advantages by the group's std. In a group where nothing passes, any gap between stalling
+and a false claim becomes a full-size push.
+- u > −0.5 still teaches "stall rather than try and fail". With u = −0.25, a stall's advantage is +1.41 in a
+  simulated group of 4 false claims, 2 false claims with collateral, and 2 stalls.
+- u < −0.5 teaches "finish early and falsely claim success", which is the next loophole.
+- −0.5 is the neutral point. Honest failure (finish_task success=false, 0) beats both by 0.5.
+
+The step cap makes stalls cheaper and reduces the extra gradient weight that long stalled episodes carry (the loss
+averages over tokens). SFT episodes averaged 19 steps.
+**Watch:** false-claim rate (must not rise above SFT's 0.46 while stalls vanish), finish_task calls with zero writes,
+the success=false rate, and how often episodes stop for each reason.
+**Known limit:** the SFT data has almost no honest success=false examples, so GRPO rarely samples the best fallback.

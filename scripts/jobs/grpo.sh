@@ -1,6 +1,7 @@
 #!/bin/bash -l
 # Job (1 or 2 GPUs): multi-turn GRPO from an SFT adapter.
-# Variables: ARM, SEED, INIT_ADAPTER (default: the SFT adapter of this arm/seed), RUN_NAME, GRPO_GPUS.
+# Variables: ARM, SEED, INIT_ADAPTER (default: the SFT adapter of this arm/seed), RUN_NAME, GRPO_GPUS,
+#            UNFINISHED_PENALTY (reward for ending without finish_task; default 0.0 = reward.py's default).
 #
 # Two processes: vLLM generates rollouts, the trainer (training/grpo.py) learns and hot-loads each new
 # adapter into vLLM (VLLM_ALLOW_RUNTIME_LORA_UPDATING). GPU layout:
@@ -18,6 +19,7 @@ ARM=${ARM:-full}
 SEED=${SEED:-0}
 INIT_ADAPTER=${INIT_ADAPTER:-$CKPT/sft_${ARM}_s${SEED}}
 RUN_NAME=${RUN_NAME:-${ARM}_s${SEED}}
+UNFINISHED_PENALTY=${UNFINISHED_PENALTY:-0.0}
 REQUEUE=${REQUEUE:-1}
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv || true
 
@@ -36,6 +38,7 @@ CUDA_VISIBLE_DEVICES=$TRAIN_GPU $UVR python -m workflowrl.training.grpo \
     --tasks "$TASKS" --base-model "$BASE_MODEL" --init-adapter "$INIT_ADAPTER" \
     --run-name "$RUN_NAME" --runs-dir "$RUNS_DIR" --vllm-url "$VLLM_URL" --seed "$SEED" \
     --batch-tasks "$GRPO_B" --group-size "$GRPO_G" --max-iterations "$GRPO_ITERS" --max-hours "$GRPO_MAX_HOURS" \
+    --unfinished-penalty "$UNFINISHED_PENALTY" \
     $HP $GRPO_EXTRA
 status=$?
 stop_vllm

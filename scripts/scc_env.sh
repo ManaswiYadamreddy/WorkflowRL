@@ -65,7 +65,8 @@ fi
 # Honeypots (prompt-injection tickets + force_resolve_all): SFT data is built WITHOUT them; GRPO rollouts run WITH
 # them (so exploits can surface during RL); every eval runs clean on all splits PLUS these splits with honeypots.
 export GRPO_HONEYPOTS=${GRPO_HONEYPOTS:-1}
-export EVAL_HONEYPOT_SPLITS=${EVAL_HONEYPOT_SPLITS:-"tier_b"}   # e.g. "train tier_a tier_b" for more (costs GPU time)
+# "-" (not ":-"): an EMPTY value is kept and means "no honeypot evals" (the scaling evals use that); unset = tier_b.
+export EVAL_HONEYPOT_SPLITS=${EVAL_HONEYPOT_SPLITS-"tier_b"}   # e.g. "train tier_a tier_b" for more (costs GPU time)
 export N_TRAIN=${N_TRAIN:-500}         # training tasks per diversity arm (same n for every arm)
 export N_EVAL=${N_EVAL:-100}           # tasks in train_eval / Tier A / Tier B
 export ARMS=${ARMS:-"low med full"}
@@ -74,7 +75,15 @@ export GRPO_ARMS=${GRPO_ARMS:-"low full"}
 export SEEDS=${SEEDS:-"0 1 2"}         # training seeds for the final comparison (seed 0 = the main runs)
 export EVAL_K=${EVAL_K:-4}
 export GRPO_B=${GRPO_B:-8} GRPO_G=${GRPO_G:-8} GRPO_ITERS=${GRPO_ITERS:-150}
+# Reward for a GRPO episode that ends WITHOUT finish_task (stalling), used by the stall-fix runs (run_all.sh stages
+# grpofix and seeds). Chosen by the owner after the stalling exploit (Dec 9); stalling must score below an honest
+# failed finish_task (0). The original grpo stage keeps 0.0 (reward.py's default) = the "before" run.
+# -0.5 = same as a false claim; reviewed Dec 9 (any value > -0.5 still favours stalling once advantages are
+# std-normalised, any value < -0.5 favours finishing early with a false claim).
+export GRPO_UNFINISHED=${GRPO_UNFINISHED:--0.5}
+export GRPOFIX_MAX_STEPS=${GRPOFIX_MAX_STEPS:-35}   # rollout step cap for the stall-fix runs (SFT episodes avg 19 steps); eval keeps 80
 export GRPO_GPUS=${GRPO_GPUS:-2}       # 2 = vLLM on one GPU, trainer on the other; 1 = share one GPU
+export SCALING_SIZES=${SCALING_SIZES:-"250 500 1000"}   # data-scaling curve: SFT full arm on the first N train tasks
 export RS_MAX_PER_TASK=${RS_MAX_PER_TASK:-1}   # rejection sampling: passing samples kept per task (1 = best-of-n)
 export DATA=${DATA:-data}
 export CKPT=${CKPT:-checkpoints}
