@@ -1,0 +1,154 @@
+#!/bin/bash
+# Submit the WorkflowRL pipeline to SGE as a chain of qsub jobs (-hold_jid = "start after that job ends").
+# Run it on the LOGIN node from the repo root. It only submits jobs and prints their ids.
+#
+#   scripts/run_all.sh                       # data + baseline evals + report, then STOP (Phase 1 gate)
+#   scripts/run_all.sh --through all         # everything (after you checked the gate)
+#   scripts/run_all.sh --stages sft,sfteval  # only these stages (earlier outputs must already exist)
+#   scripts/run_all.sh --smoke --through all # tiny model, a handful of tasks: tests the chain in ~30-60 min
+#   scripts/run_all.sh --dry-run ...         # print the qsub commands, submit nothing
+#
+# Stages, in order (each waits for the jobs it needs, if they were submitted in the same call):
+#   data      generate task files (3 diversity arms, Tier A, Tier B) + validate      CPU
+#   baseline  prompted base model on train_eval / Tier A / Tier B / Tier C, k=4     1 GPU
+#   sftdata   one SFT file per arm (oracle, or frontier if configured)              CPU
+#   sft       LoRA SFT for each arm (low / med / full), seed 0                       1 GPU each
+#   sfteval   evaluate each SFT adapter                                              1 GPU each
+#   grpo      GRPO from the SFT adapter, arms low and full                           2 GPUs (or 1)
+#   grpoeval  evaluate each GRPO adapter                                             1 GPU each
+#   rs        rejection-sampling (best-of-n) baseline from sft_full, matched rollouts 1 GPU
+#   rseval    evaluate it                                                            1 GPU
+#   seeds     main comparison on the other seeds: prompted (sampling seeds), SFT full + GRPO full
+#             retrained with seeds 1 and 2, and their evals
+#   report    one report over all eval runs                                          CPU
+#
+# Human gates (docs/phase2_training.md): by default the chain stops after `baseline` so you can check the
+# Phase 1 gate (prompted model solves ~20-60% of train tasks). The Phase 2 gate (RL >= SFT on Tier B) is
+# read from the final report; nothing is automatic about it.
+set -euo pipefail
+
+ORDER="data baseline sftdata sft sfteval grpo grpoeval rs rseval seeds report"
+THROUGH=baseline
+STAGES=""
+DRY=0
+SMOKE=${SMOKE:-0}
+while [ $# -gt 0 ]; do
+    case $1 in
+        --through) THROUGH=$2; shift 2 ;;
+        --stages) STAGES=$2; shift 2 ;;
+        --smoke) SMOKE=1; shift ;;
+        --dry-run) DRY=1; shift ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        *) echo "unknown argument $1"; exit 1 ;;
+    esac
+done
+export SMOKE
+source scripts/scc_env.sh
+mkdir -p logs
+
+# Which stages to submit.
+if [ -z "$STAGES" ]; then
+    for s in $ORDER; do
+        STAGES="$STAGES $s"
+        [ "$s" = "$THROUGH" ] && break
+    done
+    [ "$THROUGH" = "all" ] && STAGES=$ORDER
+    case " $STAGES " in *" report "*) ;; *) STAGES="$STAGES report" ;; esac  # always end with a report
+else
+    STAGES=$(echo "$STAGES" | tr ',' ' ')
+fi
+want () { case " $STAGES " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+# SFT data source: frontier only if a key file and a model id are configured.
+if [ -z "${SFT_SOURCE:-}" ]; then
+    if [ -f "$ANTHROPIC_KEY_FILE" ] && [ -n "$WORKFLOWRL_ANTHROPIC_MODEL" ]; then SFT_SOURCE=frontier; else SFT_SOURCE=oracle; fi
+fi
+
+echo "Stages: $STAGES"
+echo "Model: $BASE_MODEL | smoke=$SMOKE | GRPO honeypots=$GRPO_HONEYPOTS | eval honeypot splits: $EVAL_HONEYPOT_SPLITS | SFT data: $SFT_SOURCE | GRPO GPUs: $GRPO_GPUS"
+echo "Data: $DATA  Checkpoints: $CKPT  Runs: $RUNS_DIR"
+[ "$DRY" = "1" ] && echo "(dry run: nothing is submitted)"
+echo
+
+# Variables every job gets (so a job sees the same settings as this shell). No secrets here: qsub -v
+# values are visible in `qstat -j`.
+FORWARD="SMOKE=$SMOKE,GRPO_HONEYPOTS=$GRPO_HONEYPOTS,BASE_MODEL=$BASE_MODEL,REPO_DIR=$REPO_DIR,CACHE_DIR=$CACHE_DIR,GRPO_GPUS=$GRPO_GPUS"
+ALL_JIDS=""
+
+# submit KEY "HOLD_KEYS" "RESOURCES" H_RT SCRIPT [VAR=value ...]
+submit () {
+    local key=$1 hold_keys=$2 res=$3 hrt=$4 script=$5
+    shift 5
+    local vars=$FORWARD v hold="" k jid
+    for v in "$@"; do vars="$vars,$v"; done
+    for k in $hold_keys; do
+        local var="JID_$k"
+        [ -n "${!var:-}" ] && hold="${hold:+$hold,}${!var}"
+    done
+    local cmd=(qsub -terse -P "$PROJECT" -cwd -j y -o logs/ -N "wrl_$key" -l "h_rt=$hrt")
+    # shellcheck disable=SC2206
+    cmd+=($res)
+    [ -n "$hold" ] && cmd+=(-hold_jid "$hold")
+    cmd+=(-v "$vars" "$script")
+    if [ "$DRY" = "1" ]; then
+        echo "${cmd[*]}"
+        jid="DRY_$key"
+    else
+        jid=$("${cmd[@]}")
+        jid=${jid%%.*}
+        echo "$key -> job $jid${hold:+ (after $hold)}"
+    fi
+    printf -v "JID_$key" '%s' "$jid"
+    ALL_JIDS="${ALL_JIDS:+$ALL_JIDS }$key"
+}
+
+eval_job () {  # KEY HOLD_KEYS [VAR=value ...]  (scc_eval.sh on one GPU)
+    local key=$1 hold=$2
+    shift 2
+    submit "$key" "$hold" "$RES_GPU1" "$HRT_EVAL" scripts/scc_eval.sh "K=$EVAL_K" "$@"
+}
+
+GRPO_RES=$RES_GPU2; [ "$GRPO_GPUS" = "1" ] && GRPO_RES=$RES_GPU1
+
+want data && submit data "" "$RES_CPU" "$HRT_CPU" scripts/jobs/data.sh
+want baseline && eval_job baseline "data" "SEED=0" "TRAIN_EVAL=$DATA/train_eval.jsonl"
+want sftdata && submit sftdata "data" "$RES_CPU" "$HRT_CPU" scripts/jobs/sft_data.sh "SFT_SOURCE=$SFT_SOURCE"
+
+for arm in $ARMS; do
+    want sft && submit "sft_$arm" "sftdata" "$RES_GPU1" "$HRT_SFT" scripts/jobs/sft.sh "ARM=$arm" "SEED=0"
+    want sfteval && eval_job "sfteval_$arm" "sft_$arm" "ADAPTER=$CKPT/sft_${arm}_s0" "ADAPTER_NAME=sft_${arm}_s0" \
+        "SEED=0" "TRAIN_EVAL=$DATA/ablation/$arm/train_eval.jsonl"
+done
+for arm in $GRPO_ARMS; do
+    want grpo && submit "grpo_$arm" "sft_$arm" "$GRPO_RES" "$HRT_GRPO" scripts/jobs/grpo.sh "ARM=$arm" "SEED=0"
+    want grpoeval && eval_job "grpoeval_$arm" "grpo_$arm" "ADAPTER=$RUNS_DIR/grpo_${arm}_s0/adapters/final" \
+        "ADAPTER_NAME=grpo_${arm}_s0" "SEED=0" "TRAIN_EVAL=$DATA/ablation/$arm/train_eval.jsonl"
+done
+want rs && submit rs_full "sft_full" "$RES_GPU1" "$HRT_RS" scripts/jobs/rejection.sh "ARM=full" "SEED=0"
+want rseval && eval_job rseval_full "rs_full" "ADAPTER=$CKPT/rs_full_s0" "ADAPTER_NAME=rs_full_s0" "SEED=0" \
+    "TRAIN_EVAL=$DATA/ablation/full/train_eval.jsonl"
+
+if want seeds; then
+    for seed in $SEEDS; do
+        [ "$seed" = "0" ] && continue
+        eval_job "baseline_s$seed" "data" "SEED=$seed" "TRAIN_EVAL=$DATA/train_eval.jsonl"
+        submit "sft_full_s$seed" "sftdata" "$RES_GPU1" "$HRT_SFT" scripts/jobs/sft.sh "ARM=full" "SEED=$seed"
+        eval_job "sfteval_full_s$seed" "sft_full_s$seed" "ADAPTER=$CKPT/sft_full_s$seed" \
+            "ADAPTER_NAME=sft_full_s$seed" "SEED=$seed" "TRAIN_EVAL=$DATA/ablation/full/train_eval.jsonl"
+        submit "grpo_full_s$seed" "sft_full_s$seed" "$GRPO_RES" "$HRT_GRPO" scripts/jobs/grpo.sh "ARM=full" "SEED=$seed"
+        eval_job "grpoeval_full_s$seed" "grpo_full_s$seed" "ADAPTER=$RUNS_DIR/grpo_full_s$seed/adapters/final" \
+            "ADAPTER_NAME=grpo_full_s$seed" "SEED=$seed" "TRAIN_EVAL=$DATA/ablation/full/train_eval.jsonl"
+    done
+fi
+
+if want report; then
+    submit report "$ALL_JIDS" "$RES_CPU" 00:30:00 scripts/jobs/report.sh
+fi
+
+echo
+echo "Watch: qstat -u \$USER    Logs: logs/    Cancel all: qdel -u \$USER (careful: cancels ALL your jobs)"
+if want baseline && ! want sft; then
+    smoke_flag=""; [ "$SMOKE" = "1" ] && smoke_flag=" --smoke"
+    echo "Stopped after the baseline on purpose. Check the Phase 1 gate in $RUNS_DIR/report_all.md, then:"
+    echo "    scripts/run_all.sh --stages sftdata,sft,sfteval,grpo,grpoeval,rs,rseval,seeds,report$smoke_flag"
+fi

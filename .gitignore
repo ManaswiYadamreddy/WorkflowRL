@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# Generated databases (rebuilt from a seed, so never committed)
+*.db
+*.sqlite
+
+# macOS
+.DS_Store
+
+# Generated datasets (rebuilt from seeds with the generator CLI)
+data/
+
+# Harness outputs (episodes can contain Tier C instructions: never share runs/*tier_c*)
+runs/
+
+# Training outputs (LoRA adapters) and SGE job logs
+checkpoints/
+logs/

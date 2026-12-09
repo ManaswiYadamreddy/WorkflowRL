@@ -1,0 +1,34 @@
+[project]
+name = "workflowrl"
+version = "0.1.0"
+description = "Train small LLM agents with RL to complete multi-step workplace tasks via MCP tools"
+authors = [
+    { name = "ManaswiYadamreddy", email = "manaswiy03@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=2.3.0",
+]
+
+[project.optional-dependencies]
+# Training (SFT + GRPO) on the SCC GPU nodes:  uv sync --extra train
+# Not needed for the world/tools/grader/harness or the test suite (training modules import these lazily).
+# vLLM is NOT here: it pins its own torch version, so it lives in a separate venv (scripts/scc_setup.sh).
+train = [
+    "torch>=2.6",
+    "transformers>=5.0,<6",   # v6 renames gradient_checkpointing_enable (deprecation warning in 5.x)
+    "peft>=0.17",
+    "accelerate>=1.0",
+    "openai>=1.60",           # GRPO rollouts call vLLM's OpenAI-compatible server through the harness
+    "anthropic>=0.40",        # frontier SFT data / baseline
+    "jinja2>=3.1",            # chat templates
+]
+
+[build-system]
+requires = ["uv_build>=0.12.13,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
