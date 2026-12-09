@@ -264,6 +264,16 @@ def _block_to_param(block) -> dict:
     return block.to_dict()
 
 
+def anthropic_usage(u) -> dict:
+    """The API's usage object -> our usage dict (see api_cost.py for what each count means).
+    input_tokens excludes cache reads and writes, so prompt_tokens (the whole prompt) is the sum of all three."""
+    uncached = int(getattr(u, "input_tokens", 0) or 0)
+    read = int(getattr(u, "cache_read_input_tokens", 0) or 0)
+    written = int(getattr(u, "cache_creation_input_tokens", 0) or 0)
+    return {"prompt_tokens": uncached + read + written, "completion_tokens": int(getattr(u, "output_tokens", 0) or 0),
+            "input_tokens": uncached, "cache_read_input_tokens": read, "cache_creation_input_tokens": written}
+
+
 class AnthropicPolicy(Policy):
     """Frontier baseline through the Anthropic Messages API with tool use (a manual tool loop).
 
@@ -297,6 +307,10 @@ class AnthropicPolicy(Policy):
             "messages": conv,
             "tools": [{"name": t["function"]["name"], "description": t["function"]["description"],
                        "input_schema": t["function"]["parameters"]} for t in tools],
+            # Automatic prompt caching: the API puts a cache breakpoint on the last cacheable block. Every
+            # step of an episode resends the same prefix (tools + system + earlier turns) plus a bit more, so
+            # from the 2nd step on the prefix is read from the cache (~10x cheaper) instead of paid again.
+            "cache_control": {"type": "ephemeral"},
         }
         if self.temperature is not None:
             kwargs["temperature"] = self.temperature
@@ -312,9 +326,33 @@ class AnthropicPolicy(Policy):
         text = "\n".join(b["text"] for b in blocks if b["type"] == "text")
         calls = [ToolCall(id=b["id"], name=b["name"], arguments=json.dumps(b["input"]))
                  for b in blocks if b["type"] == "tool_use"]
-        usage = {"prompt_tokens": response.usage.input_tokens, "completion_tokens": response.usage.output_tokens}
+        usage = anthropic_usage(response.usage)
         return AssistantTurn(content=text, tool_calls=calls, usage=usage,
                              finish_reason=response.stop_reason, provider_content=blocks)
+
+
+class BudgetedPolicy(Policy):
+    """Wraps a paid-API policy: checks the run's budget before every call and adds each call's cost after it.
+
+    guard: an api_cost.BudgetGuard shared by every episode of the run. Once the cap is reached the next call
+    raises BudgetExceeded (no request is sent); run_batch then stops the run and keeps finished episodes.
+    """
+
+    def __init__(self, inner: Policy, guard):
+        self.inner = inner
+        self.guard = guard
+        self.name = inner.name
+        self.model = inner.model
+
+    def for_episode(self, spec, world_db, messy):
+        inner = self.inner.for_episode(spec, world_db, messy)
+        return self if inner is self.inner else BudgetedPolicy(inner, self.guard)
+
+    def next_message(self, messages, tools, seed=None):
+        self.guard.check()
+        turn = self.inner.next_message(messages, tools, seed=seed)
+        self.guard.add(turn.usage)
+        return turn
 
 
 # ---------- scripted policies (tests and sanity checks; no model) ----------

@@ -161,7 +161,7 @@ class EpisodeResult:
     steps: int  # policy calls
     n_tool_calls: int  # calls the tools actually ran (tools.log)
     n_invalid_tool_calls: int  # unknown tool / bad JSON / bad arguments
-    usage: dict  # summed {"prompt_tokens", "completion_tokens"}
+    usage: dict  # summed {"prompt_tokens", "completion_tokens"} (+ Anthropic's input/cache counts, see api_cost.py)
     policy_seconds: list[float]  # wall time of every policy call
     wall_seconds: float
     finish_reasons: list
@@ -226,8 +226,8 @@ def run_episode(
                 policy_seconds.append(round(time.perf_counter() - t0, 4))
                 steps += 1
                 finish_reasons.append(turn.finish_reason)
-                for key in usage:
-                    usage[key] += int(turn.usage.get(key, 0) or 0)
+                for key, value in turn.usage.items():  # every count the policy reports (Anthropic adds cache counts)
+                    usage[key] = usage.get(key, 0) + int(value or 0)
                 n_repaired += turn.n_repaired_tool_calls
                 messages.append(turn.to_message())
 

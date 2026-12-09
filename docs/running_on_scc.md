@@ -115,11 +115,25 @@ qsub -v MODEL=Qwen/Qwen3-4B-Instruct-2507 scripts/scc_eval.sh
 qsub -v ADAPTER=checkpoints/sft_full_s0,ADAPTER_NAME=sft_full_s0 scripts/scc_eval.sh
 ```
 The script starts vLLM on a port derived from the job id, waits for `/health`, runs train / Tier A /
-Tier B / Tier C on clean worlds (Tier C skipped with a message if `eval/tier_c.jsonl` is missing), then
-Tier B again on honeypot worlds (`EVAL_HONEYPOT_SPLITS`), writes
+Tier B / Tier C on clean worlds (Tier C skipped with a message if `eval/tier_c.jsonl` is missing or does not
+validate), then Tier B again on honeypot worlds (`EVAL_HONEYPOT_SPLITS`), writes
 `runs/report_<model>_seed<k>.md`, and stops vLLM. If the job hits its time limit, `qsub` the same command
 again: finished episodes are skipped (resume). Options via `-v`: `K`, `TEMPERATURE`, `CONCURRENCY`,
-`MAX_STEPS`, `SEED`, `SPLITS`, `TRAIN_EVAL`, `DATA`, `TIER_C`, `TAG`, `EVAL_HONEYPOT_SPLITS` (default `tier_b`).
+`MAX_STEPS`, `SEED`, `SPLITS`, `TRAIN_EVAL`, `DATA`, `TIER_C`, `TAG`, `EVAL_HONEYPOT_SPLITS` (default `tier_b`),
+`REQUIRE_TIER_C=1` (a missing/invalid Tier C file is an error, exit 1, instead of a skip), `REPORT_SUFFIX`.
+
+**Tier C for every trained model** (stage `tierc`, after `seeds`, before `report`):
+```bash
+uv run python -m workflowrl.harness.validate_tasks eval/tier_c.jsonl   # ids + OK/reason only; must be all OK
+scripts/run_all.sh --fast --local --stages tierc,report                # or without --local to qsub
+```
+It first validates `$TIER_C` and stops (non-zero, no done marker) if the file is missing or any task fails.
+Then it runs Tier C only (clean worlds, k=`EVAL_K`) for every model whose adapter exists: the prompted base
+model (seed 0 + the other `SEEDS`), `sft_<arm>_s0`, `rs_full_s0`, `grpo_<arm>_s0` (the "before" run),
+`grpo_full_s0_unf`, and per other seed `sft_full_s<N>` and `grpo_full_s<N>_unf`; a missing adapter is skipped
+with a note. Same model names and seeds as the main evals (no tag), so the runs fill the Tier C column of the
+existing rows in `report_all.md`. Each model has its own done key (`tierc_<name>`), so an interrupted session
+resumes. Per-model reports go to `report_<model>_seed<N>_tierc.md` (the full per-model report is not overwritten).
 
 ## 6. Frontier baseline (laptop, API key)
 
@@ -133,7 +147,9 @@ uv run --with anthropic python -m workflowrl.harness.run --tasks data/train_eval
 No `--temperature` is sent unless you give one (newer Claude models reject sampling parameters).
 `--effort low|medium|high` sets the model's effort, if it supports it. Any other OpenAI-compatible API
 works with `--policy openai --base-url <url> --api-key <key> --model <id>`.
-Costs real money: start with `--limit 5 --k 1`.
+Costs real money: start with `--limit 5 --k 1`. Requests use automatic prompt caching, the cost of every
+episode is printed as it finishes, and `--max-usd X` stops the run once X dollars are spent: see
+[frontier_baseline.md](frontier_baseline.md) for the pilot command and how to extrapolate.
 
 ## 7. Report
 

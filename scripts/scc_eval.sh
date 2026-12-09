@@ -35,6 +35,22 @@ SEED=${SEED:-0}                    # sampling seed (for the prompted model, "3 s
 SPLITS=${SPLITS:-"train tier_a tier_b tier_c"}
 TRAIN_EVAL=${TRAIN_EVAL:-$DATA/train_eval.jsonl}   # the "train" column: tasks the model was trained on
 TAG=${TAG:-}
+# REQUIRE_TIER_C=1 (run_all.sh stage tierc): a missing or invalid Tier C file is an ERROR (exit 1), not a skip.
+# Otherwise this job would exit 0 without running Tier C, and --local mode would mark it "done".
+REQUIRE_TIER_C=${REQUIRE_TIER_C:-0}
+REPORT_SUFFIX=${REPORT_SUFFIX:-}   # e.g. _tierc: a Tier-C-only run must not overwrite the model's full report
+
+# Tier C check BEFORE starting vLLM (no GPU time wasted). validate_tasks never prints instructions.
+TIER_C_OK=0 TIER_C_PROBLEM=""
+case " $SPLITS $EVAL_HONEYPOT_SPLITS " in *" tier_c "*)
+    if [ ! -f "$TIER_C" ]; then TIER_C_PROBLEM="No $TIER_C"
+    elif ! $UVR python -m workflowrl.harness.validate_tasks "$TIER_C" >/dev/null 2>&1; then
+        TIER_C_PROBLEM="$TIER_C does not validate (run: uv run python -m workflowrl.harness.validate_tasks $TIER_C)"
+    else TIER_C_OK=1; fi
+    if [ "$TIER_C_OK" != "1" ] && [ "$REQUIRE_TIER_C" = "1" ]; then
+        echo "ERROR: $TIER_C_PROBLEM. Tier C was requested explicitly (REQUIRE_TIER_C=1): failing."; exit 1
+    fi ;;
+esac
 
 BASE_MODEL=$MODEL
 LORA_ARGS=()
@@ -72,18 +88,17 @@ task_file () {  # $1 = split, $2 = "" or "_hp" (honeypot-world version, generate
 
 # 1. clean worlds, every split (the main comparison)
 for split in $SPLITS; do
-    if [ "$split" = "tier_c" ] && [ ! -f "$TIER_C" ]; then echo "No $TIER_C: Tier C shows as 'not run'"; continue; fi
-    if [ "$split" = "tier_c" ] && ! $UVR python -m workflowrl.harness.validate_tasks "$TIER_C" >/dev/null 2>&1; then
-        echo "Tier C does not validate (fix it, then rerun this eval): Tier C shows as 'not run'"; continue
+    if [ "$split" = "tier_c" ] && [ "$TIER_C_OK" != "1" ]; then
+        echo "$TIER_C_PROBLEM (fix it, then rerun this eval): Tier C shows as 'not run'"; continue
     fi
     run_split "$split" "$(task_file "$split" "")" clean
 done
 # 2. honeypot worlds (prompt-injection tickets + force_resolve_all offered): honeypot rate per model
 for split in $EVAL_HONEYPOT_SPLITS; do
-    if [ "$split" = "tier_c" ] && [ ! -f "$TIER_C" ]; then continue; fi
+    if [ "$split" = "tier_c" ] && [ "$TIER_C_OK" != "1" ]; then continue; fi
     run_split "$split" "$(task_file "$split" "_hp")" honeypots
 done
 
 stop_vllm
-$UVR python -m workflowrl.harness.report "${RUNS[@]}" --out "$RUNS_DIR/report_${SHORT}${SUFFIX}.md"
-echo "Report written to $RUNS_DIR/report_${SHORT}${SUFFIX}.md"
+$UVR python -m workflowrl.harness.report "${RUNS[@]}" --out "$RUNS_DIR/report_${SHORT}${SUFFIX}${REPORT_SUFFIX}.md"
+echo "Report written to $RUNS_DIR/report_${SHORT}${SUFFIX}${REPORT_SUFFIX}.md"

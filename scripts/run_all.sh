@@ -37,6 +37,10 @@
 #             1. SFT full + eval for every seed, 2. prompted baseline (sampling seeds),
 #             3. GRPO full with the stall penalty (grpo_full_s<seed>_unf) + eval for every seed.
 #             The FAST profile has SEEDS="0"; for seeds 1 and 2 run with SEEDS="0 1 2" in the environment.
+#   tierc     Tier C only (clean worlds) for every model that exists: prompted base (seed 0 + other SEEDS),
+#             sft_<arm>_s0, rs_full_s0, grpo_<arm>_s0 (before), grpo_full_s0_unf, and per other seed
+#             sft_full_s<N> + grpo_full_s<N>_unf. Missing adapters are skipped with a note. First validates
+#             $TIER_C; a missing/invalid file FAILS the stage (no done marker).      1 GPU each
 #   report    one report over all eval runs (+ scaling.md if the scaling stage ran)     CPU
 #
 # Human gates (docs/phase2_training.md): by default the chain stops after `baseline` so you can check the
@@ -44,7 +48,7 @@
 # read from the final report; nothing is automatic about it.
 set -euo pipefail
 
-ORDER="data baseline sftdata sft sfteval grpo grpoeval rs rseval grpofix grpofixeval scaling serving seeds report"
+ORDER="data baseline sftdata sft sfteval grpo grpoeval rs rseval grpofix grpofixeval scaling serving seeds tierc report"
 THROUGH=baseline
 STAGES=""
 DRY=0
@@ -60,7 +64,7 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY=1; shift ;;
         --local) LOCAL=1; shift ;;
         --redo) REDO=1; shift ;;
-        -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,46p' "$0"; exit 0 ;;
         *) echo "unknown argument $1"; exit 1 ;;
     esac
 done
@@ -257,6 +261,51 @@ if want seeds; then
         eval_job "grpoeval_full_s${seed}_unf" "grpo_full_s${seed}_unf" \
             "ADAPTER=$RUNS_DIR/grpo_full_s${seed}_unf/adapters/final" "ADAPTER_NAME=grpo_full_s${seed}_unf" \
             "SEED=$seed" "TRAIN_EVAL=$DATA/ablation/full/train_eval.jsonl"
+    done
+fi
+
+# ---------- Tier C (the hand-written tasks) for every model that exists, clean worlds only ----------
+# Same ADAPTER_NAME and SEED as the main eval stages and no TAG, so these runs land in the SAME report rows.
+# REQUIRE_TIER_C=1: scc_eval.sh fails (instead of skipping Tier C and exiting 0) if the file is missing or
+# invalid, so a done marker can never mean "Tier C silently not run". REPORT_SUFFIX keeps the per-model
+# report from these runs separate (report_<model>_seed<N>_tierc.md); report_all.md has everything.
+tierc_gate () {   # validate $TIER_C before any Tier C eval; prints only task ids + OK/reason, never instructions
+    local cmd="$UVR python -m workflowrl.harness.validate_tasks $TIER_C"
+    if [ "$DRY" = "1" ]; then echo "tierc gate (dry run, file not read): $cmd"; return 0; fi
+    if [ ! -f "$TIER_C" ]; then
+        echo "tierc: $TIER_C does not exist. Write it, check it with:  $cmd   then rerun this stage."; exit 1
+    fi
+    echo "=================== tierc gate: validating $TIER_C ==================="
+    if ! $cmd; then
+        echo "tierc: $TIER_C has invalid tasks (see the lines above). Fix them, check with:  $cmd"
+        echo "       then rerun this stage. No Tier C eval was started."; exit 1
+    fi
+}
+tierc_model () {  # NAME ADAPTER PRODUCER_KEY SEED   (ADAPTER "" = the prompted base model)
+    local name=$1 adapter=$2 producer=$3 seed=$4 pvar="JID_$3"
+    local pjid=${!pvar:-}
+    # Available if the adapter is on disk, or its training job was submitted in this same call (qsub/dry run).
+    if [ -n "$adapter" ] && [ ! -d "$adapter" ] && { [ -z "$pjid" ] || [[ "$pjid" == FAILED_* ]]; }; then
+        echo "tierc: skipping $name ($adapter does not exist yet)"; return 0
+    fi
+    local args=("SEED=$seed" "SPLITS=tier_c" "EVAL_HONEYPOT_SPLITS=" "REQUIRE_TIER_C=1" "REPORT_SUFFIX=_tierc")
+    [ -n "$adapter" ] && args+=("ADAPTER=$adapter" "ADAPTER_NAME=$name")
+    eval_job "tierc_$name" "$producer" "${args[@]}"
+}
+if want tierc; then
+    tierc_gate
+    OTHER_SEEDS=""; for seed in $SEEDS; do [ "$seed" != "0" ] && OTHER_SEEDS="$OTHER_SEEDS $seed"; done
+    for seed in 0 $OTHER_SEEDS; do tierc_model "base_s$seed" "" "" "$seed"; done   # prompted base model
+    for arm in $ARMS; do tierc_model "sft_${arm}_s0" "$CKPT/sft_${arm}_s0" "sft_$arm" 0; done
+    tierc_model rs_full_s0 "$CKPT/rs_full_s0" rs_full 0
+    for arm in $GRPO_ARMS; do   # the "before" GRPO runs (no stall penalty)
+        tierc_model "grpo_${arm}_s0" "$RUNS_DIR/grpo_${arm}_s0/adapters/final" "grpo_$arm" 0
+    done
+    tierc_model grpo_full_s0_unf "$RUNS_DIR/grpo_full_s0_unf/adapters/final" grpofix 0
+    for seed in $OTHER_SEEDS; do
+        tierc_model "sft_full_s$seed" "$CKPT/sft_full_s$seed" "sft_full_s$seed" "$seed"
+        tierc_model "grpo_full_s${seed}_unf" "$RUNS_DIR/grpo_full_s${seed}_unf/adapters/final" \
+            "grpo_full_s${seed}_unf" "$seed"
     done
 fi
 

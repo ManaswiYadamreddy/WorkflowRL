@@ -12,15 +12,20 @@ Concurrency: episodes run in a thread pool. Each episode has its own world copy,
 state; vLLM batches the concurrent requests on the GPU, which is where the speed-up comes from.
 An episode whose policy call raised an unexpected error (server down after retries, bad config) is NOT
 written: it was never really attempted, and a resume will retry it. Only real attempts are counted.
+
+Budget (paid APIs, run.py --max-usd): when the policy raises BudgetExceeded, no new episodes start, episodes in
+progress stop at their next model call (not recorded: a resume with a bigger budget reruns them), and every
+episode that finished is kept. The summary then has budget_stopped=True.
 """
 
 import json
 import traceback
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
+from workflowrl.harness.api_cost import BudgetExceeded
 from workflowrl.harness.policies import Policy
 from workflowrl.harness.tool_schemas import openai_tools
 from workflowrl.harness.runner import WorldCache, episode_messy, run_episode
@@ -83,6 +88,7 @@ class BatchSummary:
     skipped: int  # already done before (resume)
     finished: int
     errors: int  # policy/infrastructure errors (not written; rerun on resume)
+    budget_stopped: bool = False  # the run stopped because the spending cap was reached
 
 
 def run_batch(
@@ -96,7 +102,9 @@ def run_batch(
     run_config: dict | None = None,
     world_cache: WorldCache | None = None,
     log: Callable[[str], None] = print,
+    record_note: Callable[[dict], str] | None = None,
 ) -> BatchSummary:
+    """record_note(record) -> extra text for an episode's log line (run.py uses it to print the running cost)."""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     config = dict(run_config or {})
@@ -124,6 +132,7 @@ def run_batch(
 
     _end_with_newline(episodes_path)
     finished = errors = consecutive_errors = 0
+    budget_stopped = False
     # The main thread is the only writer of the file, so lines can never interleave.
     with open(episodes_path, "a") as out, ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
         futures = {pool.submit(run_one, spec, s): (spec.task_id, s) for spec, s in jobs}
@@ -131,6 +140,14 @@ def run_batch(
             task_id, sample = futures[future]
             try:
                 record = future.result()
+            except CancelledError:
+                continue  # never started (the run was stopped): nothing to record
+            except BudgetExceeded as e:
+                if not budget_stopped:
+                    budget_stopped = True
+                    log(f"Stopping: {e}. No new episodes; finished ones are kept (resume with a bigger --max-usd).")
+                    pool.shutdown(wait=False, cancel_futures=True)
+                continue  # this episode was cut short: not recorded
             except Exception as e:
                 errors += 1
                 consecutive_errors += 1
@@ -151,5 +168,6 @@ def run_batch(
                 flags += f" ({', '.join(record['honeypots_fired'])})"
             log(f"  [{finished + skipped}/{len(tasks) * k}] {task_id} s{sample}: "
                 f"{'PASS' if record['passed'] else 'fail'} steps={record['steps']} "
-                f"stop={record['stop_reason']} {flags}".rstrip())
-    return BatchSummary(planned=len(jobs), skipped=skipped, finished=finished, errors=errors)
+                f"stop={record['stop_reason']} {flags}".rstrip() + (f"  {record_note(record)}" if record_note else ""))
+    return BatchSummary(planned=len(jobs), skipped=skipped, finished=finished, errors=errors,
+                        budget_stopped=budget_stopped)

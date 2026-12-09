@@ -8,6 +8,10 @@ Examples (see docs/running_on_scc.md for the full workflow):
     uv run --with openai python -m workflowrl.harness.run --tasks data/train.jsonl --split train \\
         --policy openai --base-url http://localhost:8000/v1 --model Qwen/Qwen2.5-3B-Instruct --k 4
 
+    # Claude baseline pilot with a spending cap (see docs/frontier_baseline.md)
+    uv run --with anthropic python -m workflowrl.harness.run --tasks data/fast2/tier_b.jsonl --split tier_b \\
+        --policy anthropic --model claude-sonnet-5-5 --effort low --k 1 --limit 5 --max-usd 1
+
     # Tier C: tasks are read from the given path (default eval/tier_c.jsonl) at run time
     uv run --with openai python -m workflowrl.harness.run --split tier_c --policy openai ...
 
@@ -23,14 +27,17 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from workflowrl.harness.api_cost import BudgetGuard, cost_usd, price_for
 from workflowrl.harness.batch import run_batch
-from workflowrl.harness.policies import AnthropicPolicy, NoOpPolicy, OpenAICompatPolicy, ScriptedOraclePolicy
+from workflowrl.harness.policies import (AnthropicPolicy, BudgetedPolicy, NoOpPolicy, OpenAICompatPolicy,
+                                         ScriptedOraclePolicy)
 from workflowrl.harness.prompts import PROMPT_VERSION
 from workflowrl.tasks.generator import TRAIN_WORLD_SEED, load_tasks
 from workflowrl.tasks.heldout import is_held_out
 from workflowrl.world.messy import MessyConfig
 
 SPLITS = ("train", "tier_a", "tier_b", "tier_c")
+EXIT_BUDGET = 3  # exit code when --max-usd stopped the run (finished episodes are kept; rerun to resume)
 DEFAULT_TIER_C_PATH = "eval/tier_c.jsonl"
 
 
@@ -112,6 +119,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--run-name", default=None, help="folder name under --runs-dir (same name = resume)")
     p.add_argument("--runs-dir", default="runs")
     p.add_argument("--tag", default=None, help="extra label for the report row (e.g. 'sft-step500')")
+    p.add_argument("--max-usd", type=float, default=None,
+                   help="anthropic only: stop the run once this many dollars are spent in THIS invocation "
+                        "(finished episodes are kept; in-flight calls may overshoot slightly)")
     args = p.parse_args(argv)
     args.temperature_set = args.temperature is not None
     if args.temperature is None:
@@ -140,6 +150,17 @@ def main(argv: list[str] | None = None) -> None:
 
     policy = make_policy(args)
     model_name = policy.model
+    guard = None
+    if args.policy == "anthropic":
+        if price_for(model_name) is None:
+            if args.max_usd is not None:
+                sys.exit(f"--max-usd: no price for {model_name} in workflowrl/harness/api_cost.py; add it first.")
+            print(f"NOTE: no price for {model_name} in api_cost.py: cost is not tracked.")
+        else:
+            guard = BudgetGuard(model_name, args.max_usd)  # also used without a cap, to print the cost
+            policy = BudgetedPolicy(policy, guard)
+    elif args.max_usd is not None:
+        sys.exit("--max-usd is only for --policy anthropic (the other policies cost no API money).")
     run_name = args.run_name or "_".join(
         x for x in (args.policy, model_name.split("/")[-1], args.split, messy.name(), args.tag) if x)
     config = {
@@ -163,19 +184,31 @@ def main(argv: list[str] | None = None) -> None:
         "n_tasks": len(tasks),
         "limit": args.limit,
         "tag": args.tag,
+        "max_usd": args.max_usd,
         "git_commit": git_commit(),
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     run_dir = Path(args.runs_dir) / run_name
     print(f"Run {run_name}: {len(tasks)} tasks x {args.k} samples, policy={args.policy} model={model_name} "
           f"messy={messy.name()} prompt={PROMPT_VERSION}")
+    note = None
+    if guard is not None:
+        cap = f" of ${guard.max_usd:.2f}" if guard.max_usd is not None else ""
+        note = lambda record: f"${cost_usd(record['usage'], model_name):.4f} (run so far ${guard.spent_usd:.4f}{cap})"
     try:
         summary = run_batch(tasks, policy, run_dir, k=args.k, concurrency=args.concurrency, messy=messy,
-                            max_steps=args.max_steps, run_config=config)
+                            max_steps=args.max_steps, run_config=config, record_note=note)
     except ValueError as e:
         sys.exit(str(e))
     print(json.dumps(summary.__dict__))
+    if guard is not None:
+        per_ep = f"${guard.spent_usd / summary.finished:.4f} per finished episode" if summary.finished else "no episode finished"
+        print(f"API cost of this invocation: ${guard.spent_usd:.4f} over {guard.n_calls} calls, {summary.finished} "
+              f"finished episodes ({per_ep}). Prices: workflowrl/harness/api_cost.py (estimate, not the bill).")
     print(f"Report: uv run python -m workflowrl.harness.report {run_dir}")
+    if summary.budget_stopped:
+        print(f"Stopped by --max-usd {args.max_usd}: rerun the same command (bigger --max-usd) to resume.")
+        sys.exit(EXIT_BUDGET)
     if summary.errors:
         sys.exit(1)  # some episodes were not recorded; rerun the same command to retry them
 
