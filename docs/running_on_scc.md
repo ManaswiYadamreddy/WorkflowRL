@@ -143,3 +143,23 @@ uv run python -m workflowrl.harness.report runs/<run1> runs/<run2> ... --out run
 
 Runs with the same policy, model, messy switches, temperature, prompt version and `--tag` form one row;
 missing splits say "not run". Add `--no-details` for only the summary tables.
+
+## Running live in your terminal (no batch jobs)
+
+GPUs are only on compute nodes, so first get an *interactive* GPU session, then run the pipeline with `--local`.
+Each step then runs right there, one after another, with live output (also saved to `logs/*.local.log`).
+
+```bash
+ssh scc1                     # always the same login node, so you can reattach later
+tmux new -s wrl              # keeps the session alive if your laptop disconnects (reattach: ssh scc1; tmux attach -t wrl)
+qrsh -P cs599bg -l gpus=1 -l gpu_c=8.0 -l gpu_memory=48G -pe omp 8 -l h_rt=12:00:00   # use gpus=2 for faster GRPO
+cd /projectnb/cs599bg/manaswi/WorkflowRT
+nvidia-smi                   # check you got a GPU (and the driver version)
+scripts/run_all.sh --local --smoke --through all     # smoke test, ~1 h
+```
+
+- With 1 GPU, `--local` automatically makes GRPO share it with vLLM (`GRPO_GPUS=1`).
+- An interactive session ends at its `h_rt` limit. The full real pipeline takes far longer than one session,
+  so run it stage by stage with `--stages ...`. Evaluations skip episodes already done and GRPO resumes from its last
+  iteration; other steps (data, SFT) simply redo their work, so give `--stages` only the ones still missing.
+- A failed step stops the run and names its log file.

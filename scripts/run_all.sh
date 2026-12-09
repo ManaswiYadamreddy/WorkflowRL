@@ -7,6 +7,8 @@
 #   scripts/run_all.sh --stages sft,sfteval  # only these stages (earlier outputs must already exist)
 #   scripts/run_all.sh --smoke --through all # tiny model, a handful of tasks: tests the chain in ~30-60 min
 #   scripts/run_all.sh --dry-run ...         # print the qsub commands, submit nothing
+#   scripts/run_all.sh --local ...           # run the steps HERE, one after another, live in this terminal
+#                                            # (inside an interactive GPU session: see docs/running_on_scc.md)
 #
 # Stages, in order (each waits for the jobs it needs, if they were submitted in the same call):
 #   data      generate task files (3 diversity arms, Tier A, Tier B) + validate      CPU
@@ -31,6 +33,7 @@ ORDER="data baseline sftdata sft sfteval grpo grpoeval rs rseval seeds report"
 THROUGH=baseline
 STAGES=""
 DRY=0
+LOCAL=0
 SMOKE=${SMOKE:-0}
 while [ $# -gt 0 ]; do
     case $1 in
@@ -38,11 +41,16 @@ while [ $# -gt 0 ]; do
         --stages) STAGES=$2; shift 2 ;;
         --smoke) SMOKE=1; shift ;;
         --dry-run) DRY=1; shift ;;
+        --local) LOCAL=1; shift ;;
         -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
         *) echo "unknown argument $1"; exit 1 ;;
     esac
 done
 export SMOKE
+# Local mode on a 1-GPU interactive session: GRPO must share that GPU with vLLM.
+if [ "$LOCAL" = "1" ] && [ -z "${GRPO_GPUS:-}" ] && command -v nvidia-smi >/dev/null; then
+    [ "$(nvidia-smi -L | wc -l)" -lt 2 ] && export GRPO_GPUS=1
+fi
 source scripts/scc_env.sh
 mkdir -p logs
 
@@ -90,7 +98,26 @@ submit () {
     cmd+=($res)
     [ -n "$hold" ] && cmd+=(-hold_jid "$hold")
     cmd+=(-v "$vars" "$script")
-    if [ "$DRY" = "1" ]; then
+    if [ "$LOCAL" = "1" ]; then
+        # Run the step right here, in order, with live output (also saved to logs/). No scheduler:
+        # the order of the calls below already respects every dependency. Stop at the first failure.
+        local log="logs/wrl_$key.local.log" status
+        echo "=================== $key  ($(date '+%H:%M:%S'))  log: $log ==================="
+        if [ "$DRY" = "1" ]; then echo "env ${vars//,/ } bash $script"; jid="DRY_$key"
+        else
+            while true; do
+                set +e
+                env ${vars//,/ } bash "$script" 2>&1 | tee -a "$log"
+                status=${PIPESTATUS[0]}
+                set -e
+                # GRPO exits 99 when its timebox is reached; locally we just resume it straight away.
+                [ "$status" = "99" ] && { echo "(resuming $key)"; continue; }
+                break
+            done
+            if [ "$status" != "0" ]; then echo "STEP $key FAILED (exit $status). See $log"; exit "$status"; fi
+            jid="LOCAL_$key"
+        fi
+    elif [ "$DRY" = "1" ]; then
         echo "${cmd[*]}"
         jid="DRY_$key"
     else
@@ -146,9 +173,11 @@ if want report; then
 fi
 
 echo
-echo "Watch: qstat -u \$USER    Logs: logs/    Cancel all: qdel -u \$USER (careful: cancels ALL your jobs)"
+if [ "$LOCAL" = "1" ]; then echo "All steps finished. Logs: logs/*.local.log"
+else echo "Watch: qstat -u \$USER    Logs: logs/    Cancel all: qdel -u \$USER (careful: cancels ALL your jobs)"; fi
 if want baseline && ! want sft; then
     smoke_flag=""; [ "$SMOKE" = "1" ] && smoke_flag=" --smoke"
     echo "Stopped after the baseline on purpose. Check the Phase 1 gate in $RUNS_DIR/report_all.md, then:"
+    [ "$LOCAL" = "1" ] && smoke_flag="$smoke_flag --local"
     echo "    scripts/run_all.sh --stages sftdata,sft,sfteval,grpo,grpoeval,rs,rseval,seeds,report$smoke_flag"
 fi
