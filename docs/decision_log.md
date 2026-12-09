@@ -265,3 +265,19 @@ Format: date · decision · alternatives considered · why
 - **Alternatives:** one long job; honeypots everywhere; matching GPU-hours instead of rollouts.
 - **Why:** SGE time limits favour small resumable jobs. SFT should imitate clean solutions, while RL is where exploits appear.
   Only diversity changes between the ablation arms.
+
+## 2026-12-09 · Oracle SFT conversations carry a short written plan before the first write
+- **Decision:** `sft_data.from_oracle` puts a numbered plan in the content of the assistant turn that makes the first write
+  call: matching tickets → customer-filter join → customers skipped as recently contacted → at-most-N oldest first → final
+  target ids → meeting slots. It is built only from the task spec, the current time in the system prompt and the read-tool
+  results before that turn (never the DB or the oracle's internals). Episodes are dropped (and counted) if the plan cannot be
+  built, if its targets differ from the grader's `expected_targets`, or if its slots differ from the meetings actually booked.
+  Long id lists (> 20) are shown as a count only. On 300 train tasks: 300/300 kept clean, 298/300 with honeypots (the 2 losses
+  are oracle `not_passed`, before any plan is built).
+- **Alternatives:** keep turns empty (the model has to infer the selection rule from ids alone); text on every turn (much
+  longer, mostly filler); copy the plan from the oracle's own variables (cannot fail, so it checks nothing, and could use
+  information the model never saw); keep mismatching episodes.
+- **Why:** imitation learning only sees actions, so the *why* of a target list is invisible without it. Building the plan from
+  the transcript means a model can write the same plan from what it has seen. Checking it against the grader's SQL gives a third
+  independent implementation of the primitive semantics, and we never train on reasoning that disagrees with the actions.
+  Only oracle data changes: frontier and rejection-sampling conversations keep their own text.

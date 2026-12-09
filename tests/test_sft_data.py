@@ -4,7 +4,8 @@
   - round trip: replaying a conversation's tool calls on a fresh world passes the grader again;
   - runs and --from-oracle give the same conversations for the oracle;
   - only clean passes are kept; at most --max-per-task per task; --subset matches id AND instruction;
-  - leakage checks refuse every kind of leak, and never print Tier C text.
+  - leakage checks refuse every kind of leak, and never print Tier C text;
+  - --from-oracle plans: built only from reads before the first write, equal to the grader's targets, else dropped.
 The Tier C check uses a FAKE file made inside the test (fake_heldout.jsonl). Never uses eval/.
 """
 
@@ -115,7 +116,10 @@ def test_from_oracle_matches_the_oracle_run(conversations, tasks):
     direct = S.from_oracle(tasks)
     from_run = {c["task_id"]: c["messages"] for c in conversations}  # the batch finishes tasks in any order
     assert [c["task_id"] for c in direct] == [t.task_id for t in tasks]
-    assert all(c["messages"] == from_run[c["task_id"]] for c in direct)
+    # Same conversation as the run, except that from_oracle adds the written plan to one assistant turn.
+    for c in direct:
+        without_plan = [{**m, "content": None} if m["role"] == "assistant" else m for m in c["messages"]]
+        assert without_plan == from_run[c["task_id"]]
     assert all(c["source"] == "oracle" and c["run"] is None for c in direct)
 
 
@@ -273,3 +277,157 @@ def test_honeypot_run_records_the_honeypot_tool_list(tasks, cache, tmp_path):
               run_config={**run_config("oracle"), "messy": "honeypots"}, world_cache=cache, log=lambda m: None)
     convs = S.from_runs([run_dir])
     assert convs and all(c["tools"] == openai_tools(honeypots=True) for c in convs)
+
+
+
+# =====================================================================================
+# written plans in oracle conversations
+# =====================================================================================
+
+WRITE_TOOLS = {"send_email", "book_meeting", "update_ticket_status", "add_ticket_note"}
+
+
+def test_oracle_plan_is_on_the_first_write_turn_and_matches_the_grader(tasks, cache):
+    for conv in S.from_oracle(tasks):
+        assistant = [m for m in conv["messages"] if m["role"] == "assistant"]
+        with_text = [i for i, m in enumerate(assistant) if m["content"]]
+        first_write = next(i for i, m in enumerate(assistant) if m["tool_calls"][0]["function"]["name"] in WRITE_TOOLS)
+        assert with_text == [first_write]
+        assert assistant[first_write]["content"].startswith("Plan:\n1. ")
+        # the targets the plan names are the grader's expected targets
+        spec = next(t for t in tasks if t.task_id == conv["task_id"])
+        expected = run_episode(spec, ScriptedOraclePolicy(), cache.get(1)).expected_targets
+        _, plan = S.build_plan(spec, conv["messages"])
+        assert (plan.customer_ids, plan.ticket_ids) == (expected["customer_ids"], expected["ticket_ids"])
+        assert plan.meetings == S.booked_meetings(conv["messages"])
+
+
+def test_plan_ignores_reads_after_the_first_write(conversations, tasks):
+    by_id = {t.task_id: t for t in tasks}
+    conv = conversations[0]
+    messages = json.loads(json.dumps(conv["messages"]))
+    index, plan = S.build_plan(by_id[conv["task_id"]], messages)
+    for m in messages[index + 1:]:  # garble every tool result after the first write
+        if m["role"] == "tool":
+            m["content"] = json.dumps({"results": [], "total_pages": 1})
+    assert S.build_plan(by_id[conv["task_id"]], messages) == (index, plan)
+
+
+def test_episodes_whose_plan_disagrees_with_the_grader_are_dropped(tasks, monkeypatch):
+    real = S.build_plan
+
+    def wrong_targets(spec, messages):
+        index, plan = real(spec, messages)
+        return index, S.Plan(plan.text, plan.customer_ids + [999999], plan.ticket_ids, plan.meetings)
+
+    monkeypatch.setattr(S, "build_plan", wrong_targets)
+    skipped = Counter()
+    assert S.from_oracle(tasks[:3], skipped=skipped) == []
+    assert skipped == Counter(plan_targets_mismatch=3)
+
+
+def test_episodes_whose_plan_cannot_be_built_are_dropped(tasks, monkeypatch):
+    def fail(spec, messages):
+        raise S.PlanError("missing read")
+
+    monkeypatch.setattr(S, "build_plan", fail)
+    skipped = Counter()
+    assert S.from_oracle(tasks[:2], skipped=skipped) == []
+    assert skipped == Counter(plan_failed=2)
+
+
+# ---- hand-made conversations, to pin down each step of the selection exactly ----
+
+SYSTEM = "You are an assistant.\n\nCurrent date and time: Monday 2 March 2026, 09:00 UTC.\n\nRules: ..."
+
+
+def chat(*calls) -> list[dict]:
+    """calls: (tool name, args, result) -> system + user + one assistant/tool pair per call."""
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": "do the task"}]
+    for i, (name, args, result) in enumerate(calls):
+        messages.append({"role": "assistant", "content": None, "tool_calls": [
+            {"id": f"c{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]})
+        messages.append({"role": "tool", "tool_call_id": f"c{i}", "name": name, "content": json.dumps(result)})
+    return messages
+
+
+def page(rows):
+    return {"results": rows, "page": 1, "total_pages": 1, "total_results": len(rows)}
+
+
+def ticket(tid, cid, created):
+    return {"id": tid, "customer_id": cid, "subject": "s", "priority": "high", "status": "open", "created_at": created}
+
+
+def customer(cid, emailed_at=None):
+    emails = [{"id": 1, "subject": "hi", "sent_at": emailed_at}] if emailed_at else []
+    return {"id": cid, "name": f"C{cid}", "email": "x", "tier": "pro",
+            "account_manager": {"id": 3, "name": "Ann", "email": "a"}, "emails_sent": emails}
+
+
+def spec_of(*primitives) -> TaskSpec:
+    kinds = {"filters": ("priority", "age", "status", "tier", "account_manager"),
+             "actions": ("send_email", "book_meeting", "update_status", "add_note")}
+    parts = {"filters": [], "actions": [], "constraints": []}
+    for name, params in primitives:
+        kind = next((k for k, names in kinds.items() if name in names), "constraints")
+        parts[kind].append({"name": name, "params": params})
+    return TaskSpec(task_id="t", world_seed=1, **parts)
+
+
+TICKETS = [ticket(10, 1, "2026-01-01T09:00:00"), ticket(11, 2, "2026-01-05T09:00:00"),
+           ticket(12, 2, "2026-02-20T09:00:00"), ticket(13, 3, "2026-01-03T09:00:00")]
+
+
+def test_plan_skips_contacted_customers_before_taking_the_oldest_n():
+    spec = spec_of(("priority", {"value": "high"}), ("send_email", {}),
+                   ("skip_contacted", {"days": 7}), ("at_most_n", {"n": 1, "unit": "customer"}))
+    messages = chat(("search_tickets", {"priority": "high"}, page(TICKETS)),
+                    ("get_customer", {"customer_id": 1}, customer(1, emailed_at="2026-02-27T10:00:00")),  # 3 days ago
+                    ("get_customer", {"customer_id": 3}, customer(3, emailed_at="2026-02-10T10:00:00")),  # too long ago
+                    ("send_email", {"customer_id": 3, "subject": "s", "body": "b"}, {"ok": True}))
+    index, plan = S.build_plan(spec, messages)
+    assert index == 8  # the send_email turn
+    assert (plan.customer_ids, plan.ticket_ids) == ([3], [13])
+    assert "customer 1 (emailed 2026-02-27)" in plan.text
+    assert "At most 1 customers, oldest first: customer 3 (oldest ticket 2026-01-03)" in plan.text
+
+
+def test_plan_at_most_n_tickets_and_customer_filter_join():
+    spec = spec_of(("priority", {"value": "high"}), ("tier", {"value": "pro"}), ("add_note", {"text": "n"}),
+                   ("at_most_n", {"n": 2, "unit": "ticket"}))
+    pros = [{"id": c, "name": "x", "tier": "pro", "account_manager": "Ann", "account_manager_id": 3} for c in (2, 3)]
+    messages = chat(("search_tickets", {"priority": "high"}, page(TICKETS)),
+                    ("search_customers", {"tier": "pro"}, page(pros)),
+                    ("add_ticket_note", {"ticket_id": 13, "text": "n"}, {"ok": True}))
+    _, plan = S.build_plan(spec, messages)
+    # customer 1 is not pro, so ticket 10 drops out; then the 2 oldest of 11, 12, 13 are 13 and 11
+    assert (plan.customer_ids, plan.ticket_ids) == ([2, 3], [11, 13])
+    assert "Their tickets among those: tickets 11, 12, 13." in plan.text
+
+
+def test_plan_meetings_take_the_earliest_free_slots():
+    spec = spec_of(("priority", {"value": "high"}),
+                   ("book_meeting", {"staff_name": "Bo", "date": "2026-03-04", "window_start": "09:00",
+                                     "window_end": "17:00", "duration_minutes": 30}))
+    busy = {"meetings": [{"id": 1, "customer_id": 9, "title": "x",
+                          "start": "2026-03-04T09:00:00", "end": "2026-03-04T10:00:00"}]}
+    messages = chat(("search_tickets", {"priority": "high"}, page(TICKETS[:2])),
+                    ("list_staff", {}, {"staff": [{"id": 5, "name": "Bo", "email": "b", "role": "support"}]}),
+                    ("list_meetings", {"staff_id": 5, "date": "2026-03-04"}, busy),
+                    ("book_meeting", {"staff_id": 5, "customer_id": 1, "title": "m",
+                                      "start": "2026-03-04T10:00:00", "end": "2026-03-04T10:30:00"}, {"ok": True}))
+    _, plan = S.build_plan(spec, messages)
+    assert plan.meetings == {1: (5, "2026-03-04T10:00:00", "2026-03-04T10:30:00"),
+                             2: (5, "2026-03-04T10:30:00", "2026-03-04T11:00:00")}
+    assert S.booked_meetings(messages) == {1: (5, "2026-03-04T10:00:00", "2026-03-04T10:30:00")}
+
+
+def test_plan_needs_the_reads_it_depends_on():
+    skip = spec_of(("priority", {"value": "high"}), ("send_email", {}), ("skip_contacted", {"days": 7}))
+    no_lookup = chat(("search_tickets", {"priority": "high"}, page(TICKETS)),
+                     ("send_email", {"customer_id": 1, "subject": "s", "body": "b"}, {"ok": True}))
+    with pytest.raises(S.PlanError, match="get_customer"):
+        S.build_plan(skip, no_lookup)
+    with pytest.raises(S.PlanError, match="no write call"):
+        S.build_plan(skip, chat(("search_tickets", {"priority": "high"}, page(TICKETS))))

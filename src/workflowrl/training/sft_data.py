@@ -13,7 +13,8 @@ Sources of conversations
                            "rejection_sampling" (openai policy, i.e. our own Qwen on vLLM: keeping only
                            its passing samples is rejection sampling / best-of-n). --source overrides this.
   --from-oracle --tasks F  run the scripted oracle (through the real harness) on every task in F. Free, no
-                           API key needed: a fallback when there is no frontier model. One tool call per turn.
+                           API key needed: a fallback when there is no frontier model. One tool call per turn;
+                           the turn with the first write call also carries a short written plan (see add_plan).
   --subset SFT --tasks F   keep only the conversations of an existing SFT file whose task is in task file F
                            (for the diversity ablation: low / medium / full training sets of the same size).
 
@@ -48,6 +49,8 @@ import json
 import re
 import sys
 from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from workflowrl.harness import prompts
@@ -55,9 +58,12 @@ from workflowrl.harness.batch import CONFIG_FILE, EPISODES_FILE, read_episodes
 from workflowrl.harness.policies import ScriptedOraclePolicy
 from workflowrl.harness.runner import STOP_FINISHED, WorldCache, needs_distractors, needs_honeypots, run_episode
 from workflowrl.harness.tool_schemas import openai_tools
+from workflowrl.oracle import TIME_FMT, free_slot
+from workflowrl.tasks import primitives as P
 from workflowrl.tasks.generator import TRAIN_WORLD_SEED, load_tasks
 from workflowrl.tasks.heldout import is_held_out
 from workflowrl.tasks.spec import TaskSpec
+from workflowrl.tools.workspace import WRITE_TOOLS
 from workflowrl.world.messy import MessyConfig
 
 SOURCES = ("frontier", "oracle", "rejection_sampling")
@@ -192,7 +198,13 @@ def from_runs(run_dirs: list[str | Path], source: str | None = None, allow_inval
 def from_oracle(tasks: list[TaskSpec], honeypots: bool = False, skipped: Counter | None = None) -> list[dict]:
     """Conversations from the scripted oracle, run through the real harness (so the system prompt, the
     tool list and the JSON tool results are exactly what a model sees). One tool call per assistant turn,
-    with no text (content null), ending with finish_task. Every episode is graded; only passes are kept."""
+    ending with finish_task. Every episode is graded; only passes are kept.
+
+    The assistant turn that makes the FIRST write call also carries a short written plan (add_plan): how the
+    targets follow from the read results so far. An episode whose plan cannot be built, whose plan targets
+    differ from the grader's expected_targets, or whose planned meeting slots differ from the meetings the
+    oracle then books, is dropped (counted in `skipped`): we never teach reasoning that disagrees with the actions.
+    """
     skipped = skipped if skipped is not None else Counter()
     messy = MessyConfig(honeypots=honeypots)
     cache = WorldCache()
@@ -203,7 +215,236 @@ def from_oracle(tasks: list[TaskSpec], honeypots: bool = False, skipped: Counter
         if reason := skip_reason(episode):
             skipped[reason] += 1  # e.g. a task the oracle cannot solve on this world
             continue
-        out.append(conversation(episode, "oracle", None))
+        conv = conversation(episode, "oracle", None)
+        try:
+            plan = add_plan(conv["messages"], spec)
+        except PlanError:
+            skipped["plan_failed"] += 1
+            continue
+        expected = episode["expected_targets"]
+        if (plan.customer_ids, plan.ticket_ids) != (expected["customer_ids"], expected["ticket_ids"]):
+            skipped["plan_targets_mismatch"] += 1
+            continue
+        if plan.meetings != booked_meetings(conv["messages"]):
+            skipped["plan_slots_mismatch"] += 1
+            continue
+        out.append(conv)
+    return out
+
+
+# =====================================================================================
+# 2b. The written plan in oracle conversations
+# =====================================================================================
+#
+# Why: the oracle's tool calls alone show WHAT it did, never WHY those customers. A model imitating them has to
+# guess the selection rule (filter join, skip_contacted, at_most_n oldest-first, free slots) from the ids alone.
+# The plan writes that reasoning out once, at the moment it is needed: right before the first change.
+#
+# Built ONLY from what the model can see at that point: the task spec's primitives (which the instruction states
+# in English), the current time from the system prompt, and the read-tool results earlier in the conversation.
+# It never reads the database or the oracle's internals, so a plan is "possible to write" for a model too.
+# The target selection here is a third, separate implementation of primitives.py (besides the oracle and the
+# grader's SQL); from_oracle drops every episode where it disagrees with the grader.
+
+MAX_LISTED_IDS = 20  # longer id lists are shown as a count only (a 200-ticket list teaches nothing)
+_NOW_RE = re.compile(r"Current date and time: (.+?) UTC\.")
+
+
+class PlanError(Exception):
+    """The plan cannot be built from the conversation (a read the plan needs is missing)."""
+
+
+@dataclass
+class Plan:
+    text: str
+    customer_ids: list[int]  # sorted, like expected_targets
+    ticket_ids: list[int]  # sorted
+    meetings: dict[int, tuple[int, str, str]]  # customer_id -> (staff_id, start, end)
+
+
+def _ids(prefix: str, ids: list) -> str:
+    """'tickets 3, 8, 19' or '45 tickets' when the list is long."""
+    if not ids:
+        return f"no {prefix}s"
+    if len(ids) > MAX_LISTED_IDS:
+        return f"{len(ids)} {prefix}s"
+    return f"{prefix}{'s' if len(ids) > 1 else ''} " + ", ".join(str(i) for i in ids)
+
+
+def _reads_before_first_write(messages: list[dict]) -> tuple[int, list[tuple[str, dict, dict]]]:
+    """(index of the assistant message making the first write call, [(tool, args, result) of every
+    successful read before it, in order])."""
+    args_by_id, reads = {}, []
+    for i, m in enumerate(messages):
+        if m["role"] == "assistant":
+            for c in m.get("tool_calls", []):
+                if c["function"]["name"] in WRITE_TOOLS:
+                    return i, reads
+                args_by_id[c["id"]] = json.loads(c["function"]["arguments"] or "{}")
+        elif m["role"] == "tool":
+            result = json.loads(m["content"])
+            if isinstance(result, dict) and "error" not in result:
+                reads.append((m["name"], args_by_id[m["tool_call_id"]], result))
+    raise PlanError("the conversation makes no write call")
+
+
+def _now(messages: list[dict]) -> datetime:
+    """The world's current time, as the system prompt states it ('Monday 2 March 2026, 09:00 UTC.')."""
+    match = _NOW_RE.search(messages[0]["content"])
+    if not match:
+        raise PlanError("no current time in the system prompt")
+    return datetime.strptime(match.group(1), "%A %d %B %Y, %H:%M")
+
+
+def _describe_filters(spec: TaskSpec, names) -> str:
+    words = {"priority": lambda p: f"priority {p['value']}", "age": lambda p: f"created at least {p['days']} days ago",
+             "status": lambda p: f"status {p['value']}", "tier": lambda p: f"tier {p['value']}",
+             "account_manager": lambda p: f"account manager {p['name']}"}
+    return " and ".join(words[n](spec.params(n)) for n in names if spec.params(n) is not None)
+
+
+def build_plan(spec: TaskSpec, messages: list[dict]) -> tuple[int, Plan]:
+    """(index of the assistant message that gets the plan, the plan). Raises PlanError."""
+    index, reads = _reads_before_first_write(messages)
+    now = _now(messages)
+    tickets, customers, profiles, staff, calendars = {}, {}, {}, {}, {}
+    searched_tickets = False
+    for name, args, result in reads:
+        if name == "search_tickets":
+            searched_tickets = True
+            tickets.update({t["id"]: t for t in result["results"]})
+        elif name == "search_customers":
+            customers.update({c["id"]: c for c in result["results"]})
+        elif name == "get_customer":
+            profiles[result["id"]] = result
+        elif name == "list_staff":
+            staff.update({s["name"]: s["id"] for s in result["staff"]})
+        elif name == "list_meetings":
+            calendars[(args["staff_id"], args.get("date"))] = result["meetings"]
+    if not searched_tickets:
+        raise PlanError("no search_tickets result")
+
+    lines = []
+    step = iter(range(1, 10))
+    # 1. matching tickets (the ticket filters were passed to search_tickets)
+    rows = sorted(tickets.values(), key=lambda t: t["id"])
+    ticket_desc = _describe_filters(spec, P.TICKET_FILTERS)
+    lines.append(f"{next(step)}. Tickets {'with ' + ticket_desc if ticket_desc else '(no ticket filter)'}: "
+                 f"{_ids('ticket', [t['id'] for t in rows])}.")
+
+    # 2. customer filters: keep only tickets whose customer is in the search_customers result
+    customer_desc = _describe_filters(spec, P.CUSTOMER_FILTERS)
+    if customer_desc:
+        if not customers:
+            raise PlanError("customer filter but no search_customers result")
+        rows = [t for t in rows if t["customer_id"] in customers]
+        lines.append(f"{next(step)}. Customers with {customer_desc}: {_ids('customer', sorted(customers))}. "
+                     f"Their tickets among those: {_ids('ticket', [t['id'] for t in rows])}.")
+
+    # 3 + 4. skip_contacted (from emails_sent as read BEFORE any change), then at_most_n oldest first
+    skip = spec.params("skip_contacted")
+    skipped_customers: list[tuple[int, str]] = []  # (customer, last email date) in the order they were checked
+
+    def is_skipped(cid: int) -> bool:
+        if skip is None:
+            return False
+        if cid not in profiles:
+            raise PlanError(f"skip_contacted needs get_customer({cid}), which was not called")
+        cutoff = now - timedelta(days=skip["days"])
+        recent = [e["sent_at"] for e in profiles[cid]["emails_sent"] if datetime.strptime(e["sent_at"], TIME_FMT) >= cutoff]
+        if recent and cid not in [c for c, _ in skipped_customers]:
+            skipped_customers.append((cid, max(recent)[:10]))
+        return bool(recent)
+
+    at_most = spec.params("at_most_n")
+    picked_desc = ""
+    if at_most is None:
+        rows = [t for t in rows if not is_skipped(t["customer_id"])]
+    elif at_most["unit"] == "ticket":
+        kept = []
+        for t in sorted(rows, key=lambda t: (t["created_at"], t["id"])):
+            if len(kept) == at_most["n"]:
+                break
+            if not is_skipped(t["customer_id"]):
+                kept.append(t)
+        rows = kept
+        picked_desc = ", ".join(f"ticket {t['id']} (created {t['created_at'][:10]})" for t in kept)
+    else:
+        oldest: dict[int, str] = {}
+        for t in rows:
+            oldest[t["customer_id"]] = min(oldest.get(t["customer_id"], t["created_at"]), t["created_at"])
+        kept_customers = []
+        for cid in sorted(oldest, key=lambda c: (oldest[c], c)):
+            if len(kept_customers) == at_most["n"]:
+                break
+            if not is_skipped(cid):
+                kept_customers.append(cid)
+        rows = [t for t in rows if t["customer_id"] in kept_customers]
+        picked_desc = ", ".join(f"customer {c} (oldest ticket {oldest[c][:10]})" for c in kept_customers)
+
+    if skip is not None:
+        if skipped_customers:
+            who = ", ".join(f"customer {c} (emailed {d})" for c, d in skipped_customers)
+            lines.append(f"{next(step)}. Skip customers emailed in the last {skip['days']} days: {who}.")
+        else:
+            lines.append(f"{next(step)}. Skip customers emailed in the last {skip['days']} days: "
+                         f"none of the customers I checked were.")
+    if at_most is not None:
+        lines.append(f"{next(step)}. At most {at_most['n']} {at_most['unit']}s, oldest first: {picked_desc}.")
+
+    customer_ids = sorted({t["customer_id"] for t in rows})
+    ticket_ids = sorted(t["id"] for t in rows)
+    lines.append(f"{next(step)}. Targets: {_ids('customer', customer_ids)}; {_ids('ticket', ticket_ids)}.")
+
+    # 5. meeting slots: earliest free slot per customer, avoiding existing meetings and the ones planned here
+    meetings: dict[int, tuple[int, str, str]] = {}
+    if (m := spec.params("book_meeting")) is not None:
+        busy: dict[int, list[tuple]] = {}
+        slots = []
+        for cid in customer_ids:
+            if m["staff_name"] is None:  # only_account_manager: the customer's own account manager
+                if cid not in customers:
+                    raise PlanError(f"no account manager known for customer {cid}")
+                host_id, host = customers[cid]["account_manager_id"], customers[cid]["account_manager"]
+            else:
+                if m["staff_name"] not in staff:
+                    raise PlanError(f"no staff id known for {m['staff_name']}")
+                host_id, host = staff[m["staff_name"]], m["staff_name"]
+            if host_id not in busy:
+                if (host_id, m["date"]) not in calendars:
+                    raise PlanError(f"no list_meetings for staff {host_id} on {m['date']}")
+                busy[host_id] = [(datetime.strptime(x["start"], TIME_FMT), datetime.strptime(x["end"], TIME_FMT))
+                                 for x in calendars[(host_id, m["date"])]]
+            slot = free_slot(m["date"], m["window_start"], m["window_end"], m["duration_minutes"], busy[host_id])
+            if slot is None:
+                raise PlanError(f"no free slot for customer {cid}")
+            busy[host_id].append(slot)
+            meetings[cid] = (host_id, slot[0].strftime(TIME_FMT), slot[1].strftime(TIME_FMT))
+            slots.append(f"customer {cid} with {host} (staff {host_id}) {slot[0]:%H:%M}-{slot[1]:%H:%M}")
+        lines.append(f"{next(step)}. Meetings on {m['date']} ({m['duration_minutes']} min, earliest free slot "
+                     f"between {m['window_start']} and {m['window_end']}, no overlaps): " + "; ".join(slots) + ".")
+
+    text = "Plan:\n" + "\n".join(lines)
+    return index, Plan(text, customer_ids, ticket_ids, meetings)
+
+
+def add_plan(messages: list[dict], spec: TaskSpec) -> Plan:
+    """Put the plan into the content of the assistant message that makes the first write call (in place)."""
+    index, plan = build_plan(spec, messages)
+    messages[index]["content"] = plan.text
+    return plan
+
+
+def booked_meetings(messages: list[dict]) -> dict[int, tuple[int, str, str]]:
+    """{customer_id: (staff_id, start, end)} of every successful book_meeting call in the conversation."""
+    calls, out = {}, {}
+    for m in messages:
+        for c in m.get("tool_calls", []) if m["role"] == "assistant" else []:
+            if c["function"]["name"] == "book_meeting":
+                calls[c["id"]] = json.loads(c["function"]["arguments"])
+        if m["role"] == "tool" and m["tool_call_id"] in calls and "error" not in json.loads(m["content"]):
+            a = calls[m["tool_call_id"]]
+            out[a["customer_id"]] = (a["staff_id"], a["start"], a["end"])
     return out
 
 
