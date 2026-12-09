@@ -163,3 +163,40 @@ scripts/run_all.sh --local --smoke --through all     # smoke test, ~1 h
   so run it stage by stage with `--stages ...`. Evaluations skip episodes already done and GRPO resumes from its last
   iteration; other steps (data, SFT) simply redo their work, so give `--stages` only the ones still missing.
 - A failed step stops the run and names its log file.
+- **`--redo` only clears the "step finished" markers** (`$RUNS_DIR/.done/`). Eval steps still *resume* from the
+  `episodes.jsonl` files already in `$RUNS_DIR`, so after retraining an adapter its old episodes would be reused.
+  To re-evaluate a retrained adapter, first move its old eval run folders aside, e.g.
+  `mkdir -p $RUNS_DIR/old && mv $RUNS_DIR/openai_sft_full_s0_* $RUNS_DIR/old/`.
+
+## One GPU + GRPO: NVIDIA MPS
+
+GRPO needs two processes on the GPU at once: the vLLM server (rollouts) and the trainer. SCC GPUs run in
+**Exclusive Process** mode: only one process may hold the GPU, so the second one fails ("CUDA device busy or
+unavailable"). **NVIDIA MPS** (Multi-Process Service) fixes this: a small daemon owns the GPU and our processes
+connect to it, so the GPU only ever sees one process. vLLM then takes 35% of the memory, the trainer the rest
+(`GRPO_GPUS=1`).
+
+```bash
+export CUDA_MPS_PIPE_DIRECTORY=$TMPDIR/mps_pipe CUDA_MPS_LOG_DIRECTORY=$TMPDIR/mps_log
+mkdir -p $CUDA_MPS_PIPE_DIRECTORY $CUDA_MPS_LOG_DIRECTORY
+echo get_server_list | nvidia-cuda-mps-control || nvidia-cuda-mps-control -d   # reuse or start the daemon
+export CUDA_VISIBLE_DEVICES=0
+echo quit | nvidia-cuda-mps-control                                            # stop it (when done)
+```
+
+- **The `CUDA_VISIBLE_DEVICES=0` gotcha:** the session sets `CUDA_VISIBLE_DEVICES` to the node's GPU index (e.g. `2`).
+  Inside MPS the GPUs are renumbered from 0, and keeping `2` fails with
+  `not a valid GPU ID in the MPS visible set`. Clients must use `CUDA_VISIBLE_DEVICES=0`.
+- **Never start GPU work over ssh** (e.g. `ssh scc-a03 ...`): SCC kills any GPU process that is not inside a
+  batch or interactive job. Start everything from the session's own terminal (OnDemand desktop or `qrsh`).
+- `scripts/overnight_mps.sh` does all of the above, checks that two CUDA processes can share the GPU, then runs
+  `scripts/run_all.sh --local --fast --through all` (extra arguments are passed on). In the desktop terminal:
+
+```bash
+cd /projectnb/cs599bg/manaswi/WorkflowRT && mkdir -p logs
+nohup scripts/overnight_mps.sh > logs/overnight.log 2>&1 &
+tail -f logs/overnight.log        # Ctrl-C stops only the tail
+```
+
+  Rerunning the same command resumes (done markers, resumable evals and GRPO). The MPS daemon is left running;
+  it ends with the session.

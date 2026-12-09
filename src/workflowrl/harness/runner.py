@@ -206,6 +206,7 @@ def run_episode(
     usage = {"prompt_tokens": 0, "completion_tokens": 0}
     policy_seconds, finish_reasons = [], []
     n_invalid, error, steps = 0, "", 0
+    n_repaired = 0  # tool calls recovered from malformed <tool_call> text (policies.repair_tool_calls)
     stop_reason = STOP_MAX_STEPS
 
     with tempfile.TemporaryDirectory(prefix="workflowrl-episode-") as tmp:
@@ -227,6 +228,7 @@ def run_episode(
                 finish_reasons.append(turn.finish_reason)
                 for key in usage:
                     usage[key] += int(turn.usage.get(key, 0) or 0)
+                n_repaired += turn.n_repaired_tool_calls
                 messages.append(turn.to_message())
 
                 if not turn.tool_calls:
@@ -272,4 +274,5 @@ def run_episode(
         tool_log=tool_log,
         error=error,
         honeypots_fired=result.honeypots_fired,
+        extra={"n_repaired_tool_calls": n_repaired},
     )

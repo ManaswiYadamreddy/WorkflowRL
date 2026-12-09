@@ -281,3 +281,31 @@ Format: date · decision · alternatives considered · why
   the transcript means a model can write the same plan from what it has seen. Checking it against the grader's SQL gives a third
   independent implementation of the primitive semantics, and we never train on reasoning that disagrees with the actions.
   Only oracle data changes: frontier and rejection-sampling conversations keep their own text.
+
+## 2026-12-09 · Second fast run: 2000 oracle tasks per arm, 100 eval tasks, 100 GRPO iterations, new folders; GRPO on one GPU through MPS
+- **Decision:** the FAST profile becomes "fast2": N_TRAIN=2000 per diversity arm (low, full), N_EVAL=100, GRPO_ITERS=100
+  (GRPO on full only), one seed, in new folders `data/fast2`, `checkpoints/fast2`, `runs/fast2` (the first fast run in
+  `*/fast` stays for comparison). On a 1-GPU session, vLLM and the GRPO trainer share the GPU through NVIDIA MPS
+  (`scripts/overnight_mps.sh`, `CUDA_VISIBLE_DEVICES=0`). Rejection sampling stays matched on rollouts: k = ceil(8·8·100/2000) = 4.
+- **Alternatives:** keep 300 tasks and train more epochs; more data only for the full arm; keep N_EVAL=50; wait for a 2-GPU
+  session; switch the GPU's compute mode (not allowed for users).
+- **Why:** the written-plan SFT on 300 tasks was undertrained (pass^1 ≈ 0.04–0.09; plan targets almost never right, loops,
+  29% of episodes hit max steps), and oracle data costs nothing. The same n for every arm keeps the research question
+  clean (only diversity differs). Doubling N_EVAL narrows the confidence intervals by ~30% (1/√2). 2-GPU sessions are
+  hard to get, and Exclusive Process mode blocks two processes on one GPU; MPS lets them share it (tested Dec 9).
+
+## 2026-12-09 · Repair malformed `<tool_call>` text in the harness, for every model
+- **Decision:** when an OpenAI-compatible server (vLLM, hermes parser) returns no `tool_calls` but the text contains
+  `<tool_call>`, the harness (`policies.repair_tool_calls`) reads one JSON object after each opening tag; valid
+  `{"name", "arguments"}` objects become tool calls and the text before the first tag stays as content. The number of
+  repaired calls is logged per episode (`extra.n_repaired_tool_calls`). If nothing parses, the turn stays a no-tool-call
+  turn as before. Same rule for the base, SFT, GRPO and rejection-sampling models, and for GRPO rollouts.
+- **Alternatives:** leave it (12% of written-plan SFT episodes, 25/200, ended on a slip like `<tool_call>` instead of
+  `</tool_call>`, so the eval measured tag-writing more than the task); a custom vLLM tool parser (harder to test, tied
+  to serving); re-prompting the model (adds a turn, changes the episode); a regex (brittle with nested braces); repairing
+  only for the SFT model (unfair comparison).
+- **Why:** the model's intent is unambiguous, and the rule is deterministic, tested and identical for every model, so
+  comparisons stay fair. Logging the count keeps it honest: a model that leans on the repair is visible. Results from
+  before this change (the first fast run) are not directly comparable; fast2 re-evaluates every model, base included.
+  Side effect: in GRPO the re-rendered turn has the corrected closing tag, so training sees slightly different text
+  than the model sampled (same kind of mismatch as the existing re-tokenization note in grpo.py).

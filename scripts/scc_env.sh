@@ -29,15 +29,36 @@ export MAX_MODEL_LEN=${MAX_MODEL_LEN:-32768}
 export WORKFLOWRL_ANTHROPIC_MODEL=${WORKFLOWRL_ANTHROPIC_MODEL:-}  # frontier model id for SFT data (optional)
 export ANTHROPIC_KEY_FILE=${ANTHROPIC_KEY_FILE:-$HOME/.config/workflowrl/anthropic_key}  # chmod 600; never on the qsub line
 
-# ---------- FAST profile (FAST=1 or run_all.sh --fast): the full story in ~20 GPU-hours ----------
+# ---------- FAST profile (FAST=1 or run_all.sh --fast): the second fast run, "fast2" ----------
 # Keeps: prompted baseline, SFT at low vs full diversity (the research question), GRPO on full (RL vs SFT),
 # the rejection-sampling baseline (matched rollouts), all tiers, honeypots. Drops: the medium arm, GRPO on low,
-# extra seeds (report single-seed results with bootstrap CIs, and say so). Smaller sets: 300 train tasks/arm,
-# 50 eval tasks/split (pass^4 still uses k=4), 50 GRPO iterations. Values set here win over the defaults below.
+# extra seeds (report single-seed results with bootstrap CIs, and say so). Values set here win over the defaults below.
+#
+# fast2 (Dec 9): 2000 train tasks per arm (same n for every arm: only diversity differs), 100 eval tasks per split
+# (pass^4 still uses k=4), 100 GRPO iterations, in NEW folders data/fast2, checkpoints/fast2, runs/fast2.
+# Why: the first fast run's written-plan SFT was undertrained (pass^1 ~0.04-0.09); oracle data is free.
+#
+# The FIRST fast run ("fast") used N_TRAIN=300 N_EVAL=50 GRPO_ITERS=50 in data/fast, checkpoints/fast, runs/fast
+# (left untouched for comparison). To reproduce it, override before running:
+#   N_TRAIN=300 N_EVAL=50 GRPO_ITERS=50 DATA=data/fast CKPT=checkpoints/fast RUNS_DIR=runs/fast scripts/run_all.sh --fast ...
+#
+# Rough GPU time for fast2 on one H200 (from measured fast-run timings; minutes):
+#   data + sftdata (oracle, CPU)                                              ~10
+#   baseline eval   ~12 at N_EVAL=50, x2 for 100 tasks                         ~25
+#   SFT x 2 arms    2000 conv x 0.95 x 2 epochs / 16 = ~240 steps; 36 steps
+#                   took 11.6 min -> ~75 per arm                              ~150
+#   SFT evals x 2   ~21 at N_EVAL=50, x2 -> ~42 each                           ~85
+#   GRPO full       100 iters x 2.7                                           ~270
+#   GRPO eval                                                                  ~42
+#   RS sampling     k = ceil(8 x 8 x 100 / 2000) = 4 -> 8000 episodes at
+#                   ~40 episodes/min (eval throughput)                        ~170 (+-50)
+#   RS SFT          <= 2000 kept conversations (1 per task) from sft_full      ~50
+#   RS eval                                                                    ~42
+#   total                                                                     ~845 min = ~14 h (range ~12-16 h)
 if [ "${FAST:-0}" = "1" ] && [ "${SMOKE:-0}" != "1" ]; then
-    export N_TRAIN=${N_TRAIN:-300} N_EVAL=${N_EVAL:-50} ARMS=${ARMS:-"low full"} GRPO_ARMS=${GRPO_ARMS:-"full"}
-    export SEEDS=${SEEDS:-"0"} GRPO_ITERS=${GRPO_ITERS:-50}
-    export DATA=${DATA:-data/fast} CKPT=${CKPT:-checkpoints/fast} RUNS_DIR=${RUNS_DIR:-runs/fast}  # own folders
+    export N_TRAIN=${N_TRAIN:-2000} N_EVAL=${N_EVAL:-100} ARMS=${ARMS:-"low full"} GRPO_ARMS=${GRPO_ARMS:-"full"}
+    export SEEDS=${SEEDS:-"0"} GRPO_ITERS=${GRPO_ITERS:-100}
+    export DATA=${DATA:-data/fast2} CKPT=${CKPT:-checkpoints/fast2} RUNS_DIR=${RUNS_DIR:-runs/fast2}  # own folders
 fi
 
 # ---------- experiment sizes ----------

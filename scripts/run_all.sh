@@ -6,7 +6,7 @@
 #   scripts/run_all.sh --through all         # everything (after you checked the gate)
 #   scripts/run_all.sh --stages sft,sfteval  # only these stages (earlier outputs must already exist)
 #   scripts/run_all.sh --smoke --through all # tiny model, a handful of tasks: tests the chain in ~30-60 min
-#   scripts/run_all.sh --fast ...            # ~20 GPU-hour profile (see FAST in scripts/scc_env.sh)
+#   scripts/run_all.sh --fast ...            # fast2 profile, ~14 GPU-hours (see FAST in scripts/scc_env.sh)
 #   scripts/run_all.sh --dry-run ...         # print the qsub commands, submit nothing
 #   scripts/run_all.sh --local ...           # run the steps HERE, one after another, live in this terminal
 #                                            # (inside an interactive GPU session: see docs/running_on_scc.md)
@@ -62,7 +62,12 @@ if [ "$LOCAL" = "1" ] && [ -z "${GRPO_GPUS:-}" ]; then
     elif command -v nvidia-smi >/dev/null; then n_gpus=$(nvidia-smi -L | wc -l); else n_gpus=1; fi
     [ "$n_gpus" -lt 2 ] && export GRPO_GPUS=1
     if [ "$n_gpus" -lt 2 ] && command -v nvidia-smi >/dev/null && nvidia-smi -q | grep -q "Exclusive_Process"; then
-        echo "WARNING: 1 GPU in Exclusive Process mode: GRPO cannot share it with vLLM. Use a 2-GPU session for grpo/rs."
+        # An NVIDIA MPS daemon lets several processes share an Exclusive Process GPU (scripts/overnight_mps.sh).
+        if [ -n "${CUDA_MPS_PIPE_DIRECTORY:-}" ] && echo get_server_list | nvidia-cuda-mps-control >/dev/null 2>&1; then
+            echo "GPU is in Exclusive Process mode, but NVIDIA MPS is active ($CUDA_MPS_PIPE_DIRECTORY): GRPO can share it."
+        else
+            echo "WARNING: 1 GPU in Exclusive Process mode: GRPO cannot share it with vLLM. Use a 2-GPU session or MPS (scripts/overnight_mps.sh)."
+        fi
     fi
 fi
 source scripts/scc_env.sh
@@ -88,7 +93,8 @@ fi
 
 echo "Stages: $STAGES"
 echo "Model: $BASE_MODEL | smoke=$SMOKE | GRPO honeypots=$GRPO_HONEYPOTS | eval honeypot splits: $EVAL_HONEYPOT_SPLITS | SFT data: $SFT_SOURCE | GRPO GPUs: $GRPO_GPUS"
-echo "Data: $DATA  Checkpoints: $CKPT  Runs: $RUNS_DIR  | fast=${FAST:-0}: arms=$ARMS grpo_arms=$GRPO_ARMS seeds=$SEEDS n_train=$N_TRAIN n_eval=$N_EVAL grpo_iters=$GRPO_ITERS"
+PROFILE=full; [ "${FAST:-0}" = "1" ] && PROFILE=fast; [ "$SMOKE" = "1" ] && PROFILE=smoke
+echo "Profile: $PROFILE | Data: $DATA  Checkpoints: $CKPT  Runs: $RUNS_DIR | arms=$ARMS grpo_arms=$GRPO_ARMS seeds=$SEEDS n_train=$N_TRAIN n_eval=$N_EVAL grpo_iters=$GRPO_ITERS"
 [ "$DRY" = "1" ] && echo "(dry run: nothing is submitted)"
 echo
 

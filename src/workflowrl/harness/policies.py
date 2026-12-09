@@ -45,6 +45,8 @@ class AssistantTurn:
     finish_reason: str | None = None  # e.g. "tool_calls", "stop", "length" (OpenAI) or "tool_use", "end_turn" (Anthropic)
     # Anthropic only: the raw content blocks (incl. thinking blocks), which must be sent back unchanged.
     provider_content: list | None = None
+    # How many of tool_calls the harness recovered from malformed "<tool_call>" text (see repair_tool_calls).
+    n_repaired_tool_calls: int = 0
 
     def to_message(self) -> dict:
         """This turn as an assistant message in the canonical (OpenAI) format."""
@@ -88,6 +90,63 @@ class Policy:
 
 # Only these keys are sent to the server; our own extras (like provider_content) are dropped.
 _OPENAI_MESSAGE_KEYS = ("role", "content", "tool_calls", "tool_call_id", "name")
+
+_TOOL_CALL_TAG = "<tool_call>"
+
+
+def repair_tool_calls(content: str) -> tuple[str, list[ToolCall]]:
+    """Recover tool calls that the server failed to parse because the model wrote the tags slightly wrong.
+
+    Qwen writes a tool call as text:  <tool_call>\n{"name": ..., "arguments": {...}}\n</tool_call>
+    vLLM's "hermes" parser turns that text into structured tool_calls, but only if the tags are exactly
+    right. If the model writes "<tool_call>" again where "</tool_call>" belongs, or forgets the closing
+    tag, vLLM gives up and returns everything as plain text. Without repair, the harness would read that
+    as "no tool call" and end the episode, although the model's intent is clear.
+
+    The rule (the same for every model, it is part of the harness): after each "<tool_call>", read ONE
+    JSON object and ignore whatever follows it (a closing tag, a wrong tag, or nothing). We only look at
+    the OPENING tags, so a wrong or missing closing tag does not matter.
+
+    Returns (clean_content, calls):
+      clean_content = the text before the first "<tool_call>", stripped (the model's "thinking out loud");
+      calls         = the recovered calls, ids "repaired_0", "repaired_1", ...
+    If nothing could be recovered, returns (content, []) and the caller keeps the turn as it was.
+    """
+    decoder = json.JSONDecoder()
+    calls: list[ToolCall] = []
+    start = content.find(_TOOL_CALL_TAG)
+    while start != -1:
+        # Skip the tag and any whitespace/newlines after it: the JSON object should begin here.
+        pos = start + len(_TOOL_CALL_TAG)
+        while pos < len(content) and content[pos].isspace():
+            pos += 1
+        try:
+            # raw_decode parses one JSON value starting at `pos` and tells us where it ended. Unlike
+            # json.loads, it does not mind text after the object (like a closing tag).
+            obj, _end = decoder.raw_decode(content, pos)
+        except json.JSONDecodeError:
+            obj = None  # not valid JSON: skip this occurrence
+        call = _call_from_json(obj, len(calls))
+        if call is not None:
+            calls.append(call)
+        start = content.find(_TOOL_CALL_TAG, start + len(_TOOL_CALL_TAG))
+    if not calls:
+        return content, []
+    return content[: content.find(_TOOL_CALL_TAG)].strip(), calls
+
+
+def _call_from_json(obj, index: int) -> ToolCall | None:
+    """A parsed {"name": ..., "arguments": ...} object -> ToolCall, or None if it does not look like a call."""
+    if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
+        return None
+    args = obj.get("arguments", {})
+    if isinstance(args, dict):
+        arguments = json.dumps(args)  # ToolCall stores arguments as JSON text, like the OpenAI API does
+    elif isinstance(args, str):
+        arguments = args  # already JSON text (the runner reports an error if it is not valid JSON)
+    else:
+        return None  # e.g. a list or a number: not a tool call
+    return ToolCall(id=f"repaired_{index}", name=obj["name"], arguments=arguments)
 
 
 class OpenAICompatPolicy(Policy):
@@ -142,8 +201,15 @@ class OpenAICompatPolicy(Policy):
         if getattr(response, "usage", None) is not None:
             usage = {"prompt_tokens": response.usage.prompt_tokens or 0,
                      "completion_tokens": response.usage.completion_tokens or 0}
-        return AssistantTurn(content=msg.content or "", tool_calls=calls, usage=usage,
-                             finish_reason=choice.finish_reason)
+        content = msg.content or ""
+        n_repaired = 0
+        if not calls and _TOOL_CALL_TAG in content:
+            # The model tried to call a tool but the server could not parse it: repair (see repair_tool_calls).
+            clean, repaired = repair_tool_calls(content)
+            if repaired:
+                content, calls, n_repaired = clean, repaired, len(repaired)
+        return AssistantTurn(content=content, tool_calls=calls, usage=usage,
+                             finish_reason=choice.finish_reason, n_repaired_tool_calls=n_repaired)
 
 
 # ---------- Anthropic Messages API (frontier-model baseline) ----------
