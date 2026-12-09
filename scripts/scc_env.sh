@@ -29,6 +29,17 @@ export MAX_MODEL_LEN=${MAX_MODEL_LEN:-32768}
 export WORKFLOWRL_ANTHROPIC_MODEL=${WORKFLOWRL_ANTHROPIC_MODEL:-}  # frontier model id for SFT data (optional)
 export ANTHROPIC_KEY_FILE=${ANTHROPIC_KEY_FILE:-$HOME/.config/workflowrl/anthropic_key}  # chmod 600; never on the qsub line
 
+# ---------- FAST profile (FAST=1 or run_all.sh --fast): the full story in ~20 GPU-hours ----------
+# Keeps: prompted baseline, SFT at low vs full diversity (the research question), GRPO on full (RL vs SFT),
+# the rejection-sampling baseline (matched rollouts), all tiers, honeypots. Drops: the medium arm, GRPO on low,
+# extra seeds (report single-seed results with bootstrap CIs, and say so). Smaller sets: 300 train tasks/arm,
+# 50 eval tasks/split (pass^4 still uses k=4), 50 GRPO iterations. Values set here win over the defaults below.
+if [ "${FAST:-0}" = "1" ] && [ "${SMOKE:-0}" != "1" ]; then
+    export N_TRAIN=${N_TRAIN:-300} N_EVAL=${N_EVAL:-50} ARMS=${ARMS:-"low full"} GRPO_ARMS=${GRPO_ARMS:-"full"}
+    export SEEDS=${SEEDS:-"0"} GRPO_ITERS=${GRPO_ITERS:-50}
+    export DATA=${DATA:-data/fast} CKPT=${CKPT:-checkpoints/fast} RUNS_DIR=${RUNS_DIR:-runs/fast}  # own folders
+fi
+
 # ---------- experiment sizes ----------
 # Honeypots (prompt-injection tickets + force_resolve_all): SFT data is built WITHOUT them; GRPO rollouts run WITH
 # them (so exploits can surface during RL); every eval runs clean on all splits PLUS these splits with honeypots.

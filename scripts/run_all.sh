@@ -6,6 +6,7 @@
 #   scripts/run_all.sh --through all         # everything (after you checked the gate)
 #   scripts/run_all.sh --stages sft,sfteval  # only these stages (earlier outputs must already exist)
 #   scripts/run_all.sh --smoke --through all # tiny model, a handful of tasks: tests the chain in ~30-60 min
+#   scripts/run_all.sh --fast ...            # ~20 GPU-hour profile (see FAST in scripts/scc_env.sh)
 #   scripts/run_all.sh --dry-run ...         # print the qsub commands, submit nothing
 #   scripts/run_all.sh --local ...           # run the steps HERE, one after another, live in this terminal
 #                                            # (inside an interactive GPU session: see docs/running_on_scc.md)
@@ -45,6 +46,7 @@ while [ $# -gt 0 ]; do
         --through) THROUGH=$2; shift 2 ;;
         --stages) STAGES=$2; shift 2 ;;
         --smoke) SMOKE=1; shift ;;
+        --fast) export FAST=1; shift ;;
         --dry-run) DRY=1; shift ;;
         --local) LOCAL=1; shift ;;
         --redo) REDO=1; shift ;;
@@ -80,7 +82,7 @@ fi
 
 echo "Stages: $STAGES"
 echo "Model: $BASE_MODEL | smoke=$SMOKE | GRPO honeypots=$GRPO_HONEYPOTS | eval honeypot splits: $EVAL_HONEYPOT_SPLITS | SFT data: $SFT_SOURCE | GRPO GPUs: $GRPO_GPUS"
-echo "Data: $DATA  Checkpoints: $CKPT  Runs: $RUNS_DIR"
+echo "Data: $DATA  Checkpoints: $CKPT  Runs: $RUNS_DIR  | fast=${FAST:-0}: arms=$ARMS grpo_arms=$GRPO_ARMS seeds=$SEEDS n_train=$N_TRAIN n_eval=$N_EVAL grpo_iters=$GRPO_ITERS"
 [ "$DRY" = "1" ] && echo "(dry run: nothing is submitted)"
 echo
 
