@@ -9,6 +9,10 @@
 #   scripts/run_all.sh --dry-run ...         # print the qsub commands, submit nothing
 #   scripts/run_all.sh --local ...           # run the steps HERE, one after another, live in this terminal
 #                                            # (inside an interactive GPU session: see docs/running_on_scc.md)
+#                                            # AUTO-RESUME: a finished step leaves a marker in $RUNS_DIR/.done/;
+#                                            # rerunning the same command skips it. An unfinished eval continues
+#                                            # where it stopped and GRPO resumes from its last iteration.
+#   scripts/run_all.sh --local --redo ...    # ignore the markers and run every selected step again
 #
 # Stages, in order (each waits for the jobs it needs, if they were submitted in the same call):
 #   data      generate task files (3 diversity arms, Tier A, Tier B) + validate      CPU
@@ -34,6 +38,7 @@ THROUGH=baseline
 STAGES=""
 DRY=0
 LOCAL=0
+REDO=0
 SMOKE=${SMOKE:-0}
 while [ $# -gt 0 ]; do
     case $1 in
@@ -42,6 +47,7 @@ while [ $# -gt 0 ]; do
         --smoke) SMOKE=1; shift ;;
         --dry-run) DRY=1; shift ;;
         --local) LOCAL=1; shift ;;
+        --redo) REDO=1; shift ;;
         -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
         *) echo "unknown argument $1"; exit 1 ;;
     esac
@@ -101,13 +107,19 @@ submit () {
     if [ "$LOCAL" = "1" ]; then
         # Run the step right here, in order, with live output (also saved to logs/). No scheduler:
         # the order of the calls below already respects every dependency. Stop at the first failure.
-        local log="logs/wrl_$key.local.log" status
+        local log="logs/wrl_$key.local.log" status done_marker="$RUNS_DIR/.done/$key"
+        if [ "$REDO" != "1" ] && [ "$key" != "report" ] && [ -f "$done_marker" ]; then  # the report is always rebuilt
+            echo "=================== $key: already done on $(cat "$done_marker"), skipping ==================="
+            printf -v "JID_$key" '%s' "DONE_$key"; ALL_JIDS="${ALL_JIDS:+$ALL_JIDS }$key"
+            return 0
+        fi
         echo "=================== $key  ($(date '+%H:%M:%S'))  log: $log ==================="
         if [ "$DRY" = "1" ]; then echo "env ${vars//,/ } bash $script"; jid="DRY_$key"
         else
             while true; do
                 set +e
-                env ${vars//,/ } bash "$script" 2>&1 | tee -a "$log"
+                # -u SGE_O_WORKDIR: interactive/OnDemand sessions set it to an unrelated folder; locally we run from here.
+                env -u SGE_O_WORKDIR ${vars//,/ } bash "$script" 2>&1 | tee -a "$log"
                 status=${PIPESTATUS[0]}
                 set -e
                 # GRPO exits 99 when its timebox is reached; locally we just resume it straight away.
@@ -115,6 +127,7 @@ submit () {
                 break
             done
             if [ "$status" != "0" ]; then echo "STEP $key FAILED (exit $status). See $log"; exit "$status"; fi
+            mkdir -p "$RUNS_DIR/.done" && date '+%Y-%m-%d %H:%M' > "$done_marker"   # remember: finished
             jid="LOCAL_$key"
         fi
     elif [ "$DRY" = "1" ]; then
