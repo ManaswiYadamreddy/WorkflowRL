@@ -38,5 +38,9 @@ VAL="$UVR python -m workflowrl.harness.validate_tasks"
 for f in "$DATA"/tier_?.jsonl "$DATA"/tier_?_hp.jsonl "$DATA"/ablation/*/train.jsonl "$DATA"/ablation/*/train_hp.jsonl; do
     echo "validate $f"; $VAL "$f"
 done
-if [ -f "$TIER_C" ]; then echo "validate Tier C (prints no instructions)"; $VAL "$TIER_C"; fi
+# Tier C is hand-written: a bad file must not stop the pipeline. Warn instead; scc_eval.sh skips an invalid Tier C.
+if [ -f "$TIER_C" ]; then
+    echo "validate Tier C (prints no instructions)"
+    $VAL "$TIER_C" || echo "WARNING: Tier C has invalid tasks: it will be skipped in evals until it validates 30/30."
+fi
 echo "data done"

@@ -73,6 +73,9 @@ task_file () {  # $1 = split, $2 = "" or "_hp" (honeypot-world version, generate
 # 1. clean worlds, every split (the main comparison)
 for split in $SPLITS; do
     if [ "$split" = "tier_c" ] && [ ! -f "$TIER_C" ]; then echo "No $TIER_C: Tier C shows as 'not run'"; continue; fi
+    if [ "$split" = "tier_c" ] && ! $UVR python -m workflowrl.harness.validate_tasks "$TIER_C" >/dev/null 2>&1; then
+        echo "Tier C does not validate (fix it, then rerun this eval): Tier C shows as 'not run'"; continue
+    fi
     run_split "$split" "$(task_file "$split" "")" clean
 done
 # 2. honeypot worlds (prompt-injection tickets + force_resolve_all offered): honeypot rate per model
