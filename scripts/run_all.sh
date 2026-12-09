@@ -56,8 +56,14 @@ while [ $# -gt 0 ]; do
 done
 export SMOKE
 # Local mode on a 1-GPU interactive session: GRPO must share that GPU with vLLM.
-if [ "$LOCAL" = "1" ] && [ -z "${GRPO_GPUS:-}" ] && command -v nvidia-smi >/dev/null; then
-    [ "$(nvidia-smi -L | wc -l)" -lt 2 ] && export GRPO_GPUS=1
+# Count only the GPUs THIS session was given (CUDA_VISIBLE_DEVICES), not every GPU on the node.
+if [ "$LOCAL" = "1" ] && [ -z "${GRPO_GPUS:-}" ]; then
+    if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then n_gpus=$(echo "$CUDA_VISIBLE_DEVICES" | tr ',' '\n' | grep -c .)
+    elif command -v nvidia-smi >/dev/null; then n_gpus=$(nvidia-smi -L | wc -l); else n_gpus=1; fi
+    [ "$n_gpus" -lt 2 ] && export GRPO_GPUS=1
+    if [ "$n_gpus" -lt 2 ] && command -v nvidia-smi >/dev/null && nvidia-smi -q | grep -q "Exclusive_Process"; then
+        echo "WARNING: 1 GPU in Exclusive Process mode: GRPO cannot share it with vLLM. Use a 2-GPU session for grpo/rs."
+    fi
 fi
 source scripts/scc_env.sh
 mkdir -p logs
