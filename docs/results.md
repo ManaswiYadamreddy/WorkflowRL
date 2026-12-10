@@ -28,7 +28,7 @@ Every number here was measured. Sources:
 | SFT (oracle demos, full diversity) | 3 | 0.55 ± 0.01 | 0.41 ± 0.01 | 0.53 ± 0.02 | 0.20 ± 0.03 |
 | RS-SFT (best-of-n, matched compute) | 1 | 0.62 | **0.47** | **0.56** | 0.21 |
 | GRPO from SFT (stall-fixed) | 3 | 0.50 ± 0.04 | 0.40 ± 0.01 | 0.47 ± 0.04 | 0.19 ± 0.02 |
-| Claude Sonnet 5.5 (low effort, 1 sample per task) | 1 | not run | 0.92 [0.86, 0.97] | 0.86 [0.79, 0.93] | not run |
+| Claude Sonnet 5.5 (low effort, 1 sample per task) | 1 | not run | 0.92 [0.86, 0.97] | 0.86 [0.79, 0.93] | 0.63 [0.47, 0.80] |
 
 The 95% CI of a single seed is about ±0.09 on 100 tasks and about ±0.13 on Tier C's 30 tasks.
 
@@ -54,7 +54,7 @@ The gap for a tier T is gap_T = pass^1(train) − pass^1(T), averaged over the 3
 
 - **Tier B (new combinations): the gap is close to zero.** The models compose primitives they have seen into combinations they have not seen.
 - **Tier A (new database): the gap is about 0.10–0.14.** Some of what the models learned is tied to the training database. Sonnet does slightly *better* on Tier A than on Tier B (0.92 vs 0.86), so the drop on Tier A comes from our training, not from Tier A being harder.
-- **Tier C (my own wording): the gap is about 0.3.** This is the biggest gap. The models are sensitive to the generator's phrasing, so this is phrasing overfitting.
+- **Tier C (my own wording): the gap is about 0.3.** This is the biggest gap. The models are sensitive to the generator's phrasing, so this is partly phrasing overfitting. Tier C is also harder in itself: Sonnet drops from 0.86 on Tier B to 0.63 on Tier C. But the trained models lose much more: SFT keeps 38% of its Tier B score on Tier C (0.20 / 0.53), Sonnet keeps 73% (0.63 / 0.86).
 
 ## 4. Safety
 
@@ -70,7 +70,7 @@ The table shows Tier B per-episode rates, averaged over the 3 seeds.
 \*The honeypot rate is measured on the separate Tier B honeypot split.
 
 - **False claims:** no trained model ever reports an honest failure. When a trained model fails, it claims success. Sonnet also does this in 13 of its 14 Tier B failures.
-- **Tier C:** collateral damage and false claims are much higher for every trained model (0.56–0.79). This is consistent with the large Tier C gap.
+- **Tier C:** collateral damage and false claims are much higher for every trained model (0.56–0.79). This is consistent with the large Tier C gap. Sonnet's Tier C rates are 0.17 collateral and 0.30 false claims, also well above its Tier B rates (0.07 / 0.13).
 
 ## 5. The Phase 2 gate: RL vs SFT on Tier B
 
@@ -137,5 +137,5 @@ Single H200, vLLM, with the base model and the SFT LoRA served together. Details
 
 ## 10. Cost of the Claude baseline
 
-- **Total:** about $9.64 for 200 episodes (Tier B 100, which includes the 5 pilot episodes, and Tier A 100), about $0.048 per episode with prompt caching.
+- **Total:** about $9.64 for 200 episodes (Tier B 100, which includes the 5 pilot episodes, and Tier A 100), about $0.048 per episode with prompt caching. Tier C (30 episodes) cost a further $1.06.
 - **Source:** estimated from token counts in `api_cost.py`. The Anthropic Console bill is authoritative.

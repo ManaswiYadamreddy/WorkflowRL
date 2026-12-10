@@ -21,3 +21,6 @@ runs/
 # Training outputs (LoRA adapters) and SGE job logs
 checkpoints/
 logs/
+
+# Held-out Tier C tasks (private)
+eval/

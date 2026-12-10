@@ -412,3 +412,47 @@ std-normalised all-fail groups rewarding the "lesser" failure, and 18% of trajec
 **Decision:** leave the code unchanged for the GRPO seed 1–2 runs, so all three seeds measure the same method.
 Fix the bug (strip the trailing "\n" before a tool call in OpenAICompatPolicy) only in a separate "GRPO v2" experiment.
 **Alternative:** fix it now (rejected: the evals of later seeds would no longer be comparable to seed 0).
+
+## 2026-12-10 — tau2: cap the agent's reply length (4,096 tokens)
+**Problem:** with greedy decoding (T=0, tau2's convention) and no `max_tokens`, the SFT model fell into a repetition
+loop on 3 of 114 tasks: every reply filled the 64K context, so the conversation could run for hours.
+**Decision:** add `TAU2_AGENT_MAX_TOKENS` (default 4096) to the agent's litellm args, kill the run and resume
+(tau2 `--auto-resume` keeps finished conversations). Normal replies are a few hundred tokens, so finished results are unaffected.
+**Alternative:** let the loops run out (rejected: it could take hours and push the remaining models past the 6-hour cap).
+**Lesson:** killing processes mid-run left the MPS daemon broken; the fix is `echo quit | nvidia-cuda-mps-control`
+before restarting.
+
+## 2026-12-10 — Phase 2 gate: RL < SFT on Tier B → ship SFT (RS-SFT best), report RL honestly
+**Result (3 seeds, pass^1 Tier B):** SFT 0.53 ± 0.02, GRPO (stall-fixed) 0.47 ± 0.04. GRPO is below SFT in every seed
+(−0.03, −0.13, −0.04). RS-SFT (1 seed) 0.56 is the best model. Full table: `docs/results.md`.
+**Decision:** per the plan, ship SFT/RS-SFT as the headline model. GRPO is reported as a negative result together with the
+reward-hacking case study (stall exploit: found, fixed with −0.5 + 35-step cap, reduced but not removed: Tier B stall
+13–23% vs ≤0.5% for SFT).
+**Alternatives:** GRPO v2 now (newline fix, signal-filtered tasks, higher lr, 32K context); deferred, it needs new GPU time
+and a reward change I will write myself.
+
+## 2026-12-10 — Frontier baseline: Claude Sonnet 5.5, Tier A + B, 1 sample per task
+**Decision:** Sonnet 5.5, `effort=low`, prompt caching, 100 tasks per tier, k=1, `--max-usd` guard. Cost ≈ $9.64 (estimate).
+**Result:** Tier A 0.92, Tier B 0.86. Sets the ceiling: RS-SFT closes about 60% of the base → Sonnet gap on Tier B.
+**Alternatives:** k=4 for pass^4 (about 4x the cost, over budget); Opus (about 2x the price); Tier C (cheap, can be added later).
+**Why k=1:** pass^1 is the comparable number; the budget was $15-20 for all API work.
+
+## 2026-12-10 — Demo: static replay viewer on GitHub Pages (no live GPU)
+**Decision:** `site/` holds the project page plus a replay viewer, deployed by `.github/workflows/pages.yml`.
+`scripts/export_replays.py` turns recorded episodes into JSON: the steps (model text, tool calls, trimmed results) and the
+real database diff, made by replaying the tool log on a fresh copy of the same world and diffing with the grader's own
+`diff_worlds`. Every replayed result is checked against the recorded one (all 7 match). The viewer has a step slider, a live
+workspace panel (sent mail, notes, calendar; off-target writes in red at the end), the grader's checks, the agent's claim,
+a side-by-side comparison, and links like `replay.html#grpo_v1/end`.
+Episodes: one Tier B task (w1-s1-00093) for base / SFT / GRPO v1 / GRPO stall-fixed / Sonnet, plus one prompt-injection task
+(w1-s1-00043) for base vs SFT. No Tier C episode is ever exported (the script refuses).
+**Alternatives:** a live vLLM demo on Modal (costs money per visit, cold starts of a few minutes, and adds no evidence);
+a video only (can't be explored).
+**Why:** matches the plan's "pre-recorded trajectory viewer can replace a hosted live demo"; free, always up, and shows
+the actual behaviours behind the numbers (stalling, false claims, injection), which a live demo of one good run would not.
+Docker (`Dockerfile`, CPU-only: tests and the MCP server) and CI (`.github/workflows/tests.yml`, pytest with uv) added too.
+
+## 2026-12-10 — Frontier baseline extended to Tier C
+**Decision:** ran Claude Sonnet 5.5 on the 30 Tier C tasks with the same settings as Tier A/B (low effort, k=1, 80 steps, clean world, prompt v1), budget guard $2. Result: pass^1 0.63 [0.47, 0.80], collateral 0.17, false claim 0.30. Cost $1.06 (harness estimate).
+**Alternatives:** k=4 for pass^4 (~$4.25, over the remaining credit); skip Tier C (then the Tier C gap could not be separated from Tier C simply being harder).
+**Why:** Sonnet's drop (0.86 → 0.63) shows Tier C is genuinely harder, so the trained models' Tier C gap is not all phrasing overfitting. They still lose relatively more (SFT keeps 38% of its Tier B score, Sonnet 73%). Only the aggregate table was inspected; no Tier C task text or episode was read.
