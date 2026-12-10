@@ -40,7 +40,7 @@ The oracle must show pass^1 = 1.00; the no-op policy 0.00 with false-claim rate 
 ## 3. One-time setup on the SCC
 
 Facts about our SCC account: login host `scc1`, scheduler SGE (`qsub`, `qrsh`, `qstat`), project
-**cs599bg** (`-P cs599bg`), repo at `/projectnb/cs599bg/manaswi/WorkflowRT` (override with `REPO_DIR`).
+**cs599bg** (`-P cs599bg`), repo at `/projectnb/cs599bg/manaswi/WorkflowRL` (override with `REPO_DIR`).
 All paths, the model, the vLLM version and the GPU flags are in ONE file: `scripts/scc_env.sh`.
 
 Caches (HF_HOME, UV_CACHE_DIR, UV_PYTHON_INSTALL_DIR, PIP_CACHE_DIR, VLLM_CACHE_ROOT, ...) go to
@@ -50,7 +50,7 @@ only (~130 MB each), never full models. `pquota cs599bg` shows the project's dis
 ```bash
 ssh <you>@scc1.bu.edu
 cd /projectnb/cs599bg/manaswi
-git clone <your repo url> WorkflowRT && cd WorkflowRT
+git clone <your repo url> WorkflowRL && cd WorkflowRL
 bash scripts/scc_setup.sh       # once: uv, Python 3.12, envs, vLLM venv, model download, tests
 ```
 
@@ -69,7 +69,7 @@ Every job script starts with `source scripts/scc_env.sh`, so jobs see the same p
 
 ```bash
 qrsh -P cs599bg -l gpus=1 -l gpu_c=8.0 -l gpu_memory=48G -pe omp 8 -l h_rt=03:00:00
-cd /projectnb/cs599bg/manaswi/WorkflowRT && source scripts/scc_env.sh
+cd /projectnb/cs599bg/manaswi/WorkflowRL && source scripts/scc_env.sh
 nvidia-smi                                       # GPU type and driver version
 
 # serve the model (background), wait for /health
@@ -169,7 +169,7 @@ Each step then runs right there, one after another, with live output (also saved
 ssh scc1                     # always the same login node, so you can reattach later
 tmux new -s wrl              # keeps the session alive if your laptop disconnects (reattach: ssh scc1; tmux attach -t wrl)
 qrsh -P cs599bg -l gpus=1 -l gpu_c=8.0 -l gpu_memory=48G -pe omp 8 -l h_rt=12:00:00   # use gpus=2 for faster GRPO
-cd /projectnb/cs599bg/manaswi/WorkflowRT
+cd /projectnb/cs599bg/manaswi/WorkflowRL
 nvidia-smi                   # check you got a GPU (and the driver version)
 scripts/run_all.sh --local --smoke --through all     # smoke test, ~1 h
 ```
@@ -209,7 +209,7 @@ echo quit | nvidia-cuda-mps-control                                            #
   `scripts/run_all.sh --local --fast --through all` (extra arguments are passed on). In the desktop terminal:
 
 ```bash
-cd /projectnb/cs599bg/manaswi/WorkflowRT && mkdir -p logs
+cd /projectnb/cs599bg/manaswi/WorkflowRL && mkdir -p logs
 nohup scripts/overnight_mps.sh > logs/overnight.log 2>&1 &
 tail -f logs/overnight.log        # Ctrl-C stops only the tail
 ```

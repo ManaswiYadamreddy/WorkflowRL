@@ -5,7 +5,7 @@
 
 # ---------- where things live ----------
 export PROJECT=${PROJECT:-cs599bg}                                   # SCC project (qsub -P)
-export REPO_DIR=${REPO_DIR:-/projectnb/cs599bg/manaswi/WorkflowRT}   # the git clone
+export REPO_DIR=${REPO_DIR:-/projectnb/cs599bg/manaswi/WorkflowRL}   # the git clone
 # All caches go to the project disk, not $HOME (10 GB quota). Checkpoints are LoRA adapters only (~130 MB).
 export CACHE_DIR=${CACHE_DIR:-/projectnb/cs599bg/manaswi/cache}
 export HF_HOME=${HF_HOME:-$CACHE_DIR/hf}                   # model downloads (~8 GB for a 4B model)
@@ -60,6 +60,13 @@ if [ "${FAST:-0}" = "1" ] && [ "${SMOKE:-0}" != "1" ]; then
     export SEEDS=${SEEDS:-"0"} GRPO_ITERS=${GRPO_ITERS:-100}
     export DATA=${DATA:-data/fast2} CKPT=${CKPT:-checkpoints/fast2} RUNS_DIR=${RUNS_DIR:-runs/fast2}  # own folders
 fi
+
+# ---------- tau2-bench retail transfer test (scripts/jobs/tau2.sh; docs/tau2_transfer.md) ----------
+export TAU2_USER=${TAU2_USER:-local}     # local = free Qwen3-30B-A3B-FP8 user simulator on vLLM; haiku = paid (~$2 est.)
+export TAU2_MODELS=${TAU2_MODELS:-"base sft_full_s0 rs_full_s0 grpo_full_s0_unf"}
+export TAU2_TRIALS=${TAU2_TRIALS:-1}
+export TAU2_NUM_TASKS=${TAU2_NUM_TASKS-}  # empty = all 114 retail tasks; 5 = pilot
+export HRT_TAU2=${HRT_TAU2:-06:00:00}
 
 # ---------- experiment sizes ----------
 # Honeypots (prompt-injection tickets + force_resolve_all): SFT data is built WITHOUT them; GRPO rollouts run WITH

@@ -12,7 +12,10 @@ reward_info.reward, reward_info.reward_breakdown, messages, agent_cost, user_cos
 
 Scoring, the same way tau2 does it (tau2/metrics/agent_metrics.py):
   - a conversation passes if reward == 1 (tau2's reward is DB-match x NL-assertions on retail, 0 or 1);
-  - conversations that ended in "infrastructure_error" (the API failed, not the model) are left out;
+  - conversations that ended in "infrastructure_error" are left out. CAREFUL: tau2 (v1.0.1) turns ANY exception
+    into an infrastructure error after 3 retries, including the agent's own server refusing a too-long prompt.
+    So a model that overflows its context gets the task DROPPED, not failed. The "infra err" column shows how many;
+    --infra-as-fail counts them as failures instead (a sensitivity check: report both if they differ);
   - pass^k per task = C(c, k) / C(n, k), averaged over tasks (identical to workflowrl.harness.metrics.pass_hat_k).
 The 95% CI is a bootstrap over TASKS (workflowrl.harness.metrics.bootstrap_ci), like every other table here.
 """
@@ -76,12 +79,12 @@ def _rate(values) -> float | None:
     return mean(values) if values else None
 
 
-def summarize_run(path: Path, ks=(1,), meta: dict | None = None) -> dict:
-    """One results.json -> one summary row."""
+def summarize_run(path: Path, ks=(1,), meta: dict | None = None, infra_as_fail: bool = False) -> dict:
+    """One results.json -> one summary row. infra_as_fail: score infrastructure errors as failures, not drop them."""
     results = load_results(path)
     info = results.get("info") or {}
     episodes = [episode_from_simulation(s) for s in results.get("simulations") or []]
-    scored = [e for e in episodes if e["termination"] != INFRA_ERROR]
+    scored = episodes if infra_as_fail else [e for e in episodes if e["termination"] != INFRA_ERROR]
     counts = task_counts(scored)
     meta = meta or {}
     row = {
@@ -94,7 +97,7 @@ def summarize_run(path: Path, ks=(1,), meta: dict | None = None) -> dict:
         "trials": info.get("num_trials"),
         "n_tasks": len(counts),
         "n_sims": len(scored),
-        "infra_errors": len(episodes) - len(scored),
+        "infra_errors": sum(e["termination"] == INFRA_ERROR for e in episodes),
         "results": str(path),
     }
     values = per_task_pass_k(counts, 1)
@@ -164,7 +167,9 @@ def render_markdown(rows: list[dict]) -> str:
     k = max([r["passk_k"] or 1 for r in rows] or [1])
     lines = ["# tau2-bench retail: transfer test", "", comparability_note(rows), "",
              "pass^1 = share of conversations with reward 1, averaged per task. 95% CI = bootstrap over tasks. "
-             "Infrastructure errors (API failures) are excluded, as in tau2.", ""]
+             "Infrastructure errors (API failures) are excluded, as in tau2.",
+             "*infra err* > 0? Check the run's tau2.log: tau2 also files a too-long agent prompt under infrastructure "
+             "errors; rerun the summary with --infra-as-fail to count them as failures.", ""]
     head = ["user sim", "model", "tasks", "trials", "pass^1 [95% CI]"]
     if k > 1:
         head.append(f"pass^{k} [95% CI]")
@@ -188,11 +193,15 @@ def render_markdown(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def write_summary(root: Path, ks=(1,)) -> list[dict]:
-    rows = [summarize_run(p, ks, load_meta(p)) for p in find_runs(root)]
+def write_summary(root: Path, ks=(1,), infra_as_fail: bool = False) -> list[dict]:
+    rows = [summarize_run(p, ks, load_meta(p), infra_as_fail) for p in find_runs(root)]
     if not rows:
         raise SystemExit(f"No results.json under {root}")
-    (root / "summary.md").write_text(render_markdown(rows))
+    md = render_markdown(rows)
+    if infra_as_fail:
+        md = md.replace("Infrastructure errors (API failures) are excluded, as in tau2.",
+                        "Infrastructure errors are counted as FAILURES here (--infra-as-fail), unlike tau2.")
+    (root / "summary.md").write_text(md)
     with open(root / "summary.csv", "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
         writer.writeheader()
@@ -205,12 +214,14 @@ def main(argv=None) -> None:
     ap.add_argument("root", type=Path, help="folder with <user-sim>/<model>/results.json (e.g. $RUNS_DIR/tau2)")
     ap.add_argument("--ks", type=int, nargs="+", default=None,
                     help="k values; default: 1 plus the largest trial count found (pass^k needs k trials per task)")
+    ap.add_argument("--infra-as-fail", action="store_true",
+                    help="count infrastructure errors as failures instead of dropping them (sensitivity check)")
     args = ap.parse_args(argv)
     ks = args.ks
     if ks is None:
         trials = [load_results(p).get("info", {}).get("num_trials") or 1 for p in find_runs(args.root)]
         ks = (1, max(trials or [1]))
-    rows = write_summary(args.root, tuple(ks))
+    rows = write_summary(args.root, tuple(ks), args.infra_as_fail)
     print((args.root / "summary.md").read_text())
     print(f"Wrote {args.root / 'summary.md'} and summary.csv ({len(rows)} runs)")
 

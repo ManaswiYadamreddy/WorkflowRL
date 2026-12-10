@@ -9,6 +9,11 @@ gpt-5.4-mini) with no CLI flag to change it. We have no OpenAI key and must not 
 this launcher points the judge at a model we choose (the same one as the user simulator by default), then
 hands over to tau2's normal CLI. Everything else (agent, user simulator, tasks, DB check) is tau2's own code.
 
+One more small patch: tau2 parses the judge's reply with a bare json.loads. gpt-4.1 replies with plain JSON; other
+models often wrap it in ```json fences. A parse error makes tau2 RE-RUN THE WHOLE CONVERSATION (up to 3 retries) and
+then record an "infrastructure error", which is dropped from the score: a silent bias. So we cut the reply down to
+its JSON object before tau2 parses it (extract_json_object). The judge's verdicts are not changed.
+
 How to run it (scripts/jobs/tau2.sh does this):
     TAU2_JUDGE_LLM=anthropic/claude-haiku-5-5 TAU2_JUDGE_LLM_ARGS='{}' \
         $TAU2_VENV/bin/python src/workflowrl/transfer/tau2_run.py run --domain retail ...
@@ -40,6 +45,23 @@ def judge_settings(env: dict) -> tuple[str | None, dict]:
     return model, args
 
 
+def extract_json_object(text: str | None) -> str | None:
+    """The first JSON object in `text` (code fences and chatter around it removed); `text` unchanged if none."""
+    if not text:
+        return text
+    decoder = json.JSONDecoder()
+    start = text.find("{")
+    while start != -1:
+        try:
+            obj, _end = decoder.raw_decode(text, start)
+            if isinstance(obj, dict):
+                return json.dumps(obj)
+        except json.JSONDecodeError:
+            pass
+        start = text.find("{", start + 1)
+    return text
+
+
 def patch_nl_judge(model: str, args: dict) -> list[str]:
     """Point tau2's NL-assertion judge at `model`. Returns the names that were patched.
 
@@ -55,9 +77,17 @@ def patch_nl_judge(model: str, args: dict) -> list[str]:
             module.DEFAULT_LLM_NL_ASSERTIONS = model
             module.DEFAULT_LLM_NL_ASSERTIONS_ARGS = dict(args)
             patched.append(module.__name__)
-    if nl.__name__ not in patched:
-        raise RuntimeError("tau2's NL-assertion evaluator has no DEFAULT_LLM_NL_ASSERTIONS: tau2 changed, "
+    if nl.__name__ not in patched or not hasattr(nl, "generate"):
+        raise RuntimeError("tau2's NL-assertion evaluator changed (no DEFAULT_LLM_NL_ASSERTIONS / generate): "
                            "update src/workflowrl/transfer/tau2_run.py")
+    original_generate = nl.generate
+
+    def generate_json(*a, **kw):  # only the judge module's `generate` is wrapped, not the agent's or the user's
+        message = original_generate(*a, **kw)
+        message.content = extract_json_object(message.content)
+        return message
+
+    nl.generate = generate_json
     return patched
 
 

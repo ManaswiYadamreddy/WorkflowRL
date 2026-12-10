@@ -33,6 +33,8 @@
 #             250 500 1000), eval on Tier A + Tier B only; then $RUNS_DIR/scaling.md   CPU + 1 GPU each
 #   serving   vLLM serving measurements (scripts/jobs/serving.sh); a failure here is logged and the
 #             chain goes on (local mode)                                             1 GPU
+#   tau2      tau2-bench retail transfer test, base + adapters (free local or paid Haiku user sim);
+#             a failure is logged and the chain goes on (local mode)                   1-2 GPUs
 #   seeds     the other seeds in SEEDS (seed 0 = the main runs, skipped here), in this order:
 #             1. SFT full + eval for every seed, 2. prompted baseline (sampling seeds),
 #             3. GRPO full with the stall penalty (grpo_full_s<seed>_unf) + eval for every seed.
@@ -48,7 +50,7 @@
 # read from the final report; nothing is automatic about it.
 set -euo pipefail
 
-ORDER="data baseline sftdata sft sfteval grpo grpoeval rs rseval grpofix grpofixeval scaling serving seeds tierc report"
+ORDER="data baseline sftdata sft sfteval grpo grpoeval rs rseval grpofix grpofixeval scaling serving tau2 seeds tierc report"
 THROUGH=baseline
 STAGES=""
 DRY=0
@@ -119,7 +121,7 @@ FORWARD="SMOKE=$SMOKE,GRPO_HONEYPOTS=$GRPO_HONEYPOTS,BASE_MODEL=$BASE_MODEL,REPO
 ALL_JIDS=""
 # Steps that are rebuilt every time (no done marker), and steps whose failure must not stop the chain.
 ALWAYS_RERUN_KEYS="report scaling_table"
-SOFT_FAIL_KEYS="serving"
+SOFT_FAIL_KEYS="serving tau2"
 
 # submit KEY "HOLD_KEYS" "RESOURCES" H_RT SCRIPT [VAR=value ...]
 submit () {
@@ -243,6 +245,14 @@ if want serving; then
 fi
 
 # ---------- the other seeds, in priority order: all SFT, then prompted baseline, then all GRPO ----------
+# ---------- tau2-bench retail transfer test (scripts/jobs/tau2.sh, docs/tau2_transfer.md) ----------
+# local user simulator: 2 GPUs under qsub (user sim on the second); --local mode needs MPS on 1 GPU. haiku: 1 GPU.
+if want tau2; then
+    TAU2_RES=$RES_GPU1; [ "$TAU2_USER" = "local" ] && TAU2_RES=$RES_GPU2
+    submit tau2 "sft_full rs_full grpofix" "$TAU2_RES" "$HRT_TAU2" scripts/jobs/tau2.sh \
+        "TAU2_USER=$TAU2_USER" "MODELS=$TAU2_MODELS" "TAU2_TRIALS=$TAU2_TRIALS" "TAU2_NUM_TASKS=$TAU2_NUM_TASKS"
+fi
+
 if want seeds; then
     OTHER_SEEDS=""; for seed in $SEEDS; do [ "$seed" != "0" ] && OTHER_SEEDS="$OTHER_SEEDS $seed"; done
     [ -z "$OTHER_SEEDS" ] && echo "seeds: SEEDS=\"$SEEDS\" has no seed other than 0; nothing to do (try SEEDS=\"0 1 2\")"

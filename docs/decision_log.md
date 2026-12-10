@@ -360,3 +360,55 @@ averages over tokens). SFT episodes averaged 19 steps.
 **Watch:** false-claim rate (must not rise above SFT's 0.46 while stalls vanish), finish_task calls with zero writes,
 the success=false rate, and how often episodes stop for each reason.
 **Known limit:** the SFT data has almost no honest success=false examples, so GRPO rarely samples the best fallback.
+
+## 2026-12-09 — Tier C finalized (30 tasks, all validate)
+**Decision:** Tier C = 30 hand-written tasks, drafted with ChatGPT (world seed 2), stored in eval/tier_c.jsonl.
+The 8 tasks the validator rejected with too_many_targets (more than 12 targets, the oracle's cap) were narrowed
+(by adding an at_most_n limit or using more selective filters), and their instructions were updated to match.
+The validator now passes all 30.
+**Alternatives:** generate Tier C with the LLM that wrote the generator's phrasings (rejected: Tier C would no longer
+test new wording); drop the failing tasks (rejected: keeps fewer than 30).
+**Reason:** Tier C measures transfer to wording the training data never used. The file's contents are kept out of
+every development step; only the validator's OK/reason lines (which never print instructions) are inspected.
+**Note:** Tier C was written after the summary result tables were seen, but before any individual model trajectory was read.
+
+## 2026-12-09 — Tier C eval stage, Claude-baseline caching and budget guard
+**Decisions:**
+1. The `tierc` stage validates eval/tier_c.jsonl first and **fails hard** if it is invalid. The previous behaviour,
+   skipping Tier C and exiting 0, would have left a done marker that hid the fact that Tier C never ran.
+   `scc_eval.sh` gets a `REQUIRE_TIER_C=1` flag for this case; its default behaviour is unchanged.
+   Each model gets its own done key, and a model runs only if its adapter exists. Rows reuse the names and seeds of
+   the main evals, so Tier C fills the same report rows.
+2. The Claude baseline uses automatic prompt caching (top-level `cache_control`). `prompt_tokens` = the whole prompt
+   (uncached + cache read + cache write), so token counts stay comparable with the vLLM runs.
+3. Budget guard (`--max-usd`): the spend is checked before every API call. An episode that gets cut short is not
+   recorded and is rerun on resume. A small overshoot (≈ concurrency × one call) is possible. Exit code 3 = stopped by budget.
+4. Price table copied 2026-11 from the claude-api reference. The Haiku 5.5 cache-read price ($0.01/M) is an assumption.
+**Alternatives:** rerun all splits for old models (wastes GPU); manual cache breakpoints (more code, same saving here);
+no budget cap (unsafe on a $15–20 budget).
+**Note:** now that Tier C validates, every eval stage includes Tier C by default (`SPLITS` defaults to all four).
+`tierc` only backfills models that were evaluated before Tier C was valid.
+
+## 2026-12-09 — tau2-bench retail transfer test: setup
+**Decision:** run tau2-bench v1.0.1 (pinned), retail domain, all 114 tasks of the `base` split, 1 trial.
+Models: base, sft_full_s0, rs_full_s0, grpo_full_s0_unf, served by vLLM (LoRA adapters by name, hermes tool parser).
+The user simulator **and** the NL-assertion judge are the same model: by default the free Qwen3-30B-A3B-Instruct-2507-FP8
+on the same GPU; optionally Claude Haiku 5.5 (~$2 estimated, budget is $15-20).
+**Alternatives:** GPT-4.1 as the user simulator, as on the leaderboard (not affordable and would need an OpenAI account);
+our own harness's prompts (would not be a transfer test).
+**Consequences, reported honestly:** scores are NOT comparable to the public leaderboard (different simulator and judge),
+only between our own models within one table. tau2 drops conversations that hit infrastructure errors; the summary shows
+them ("infra err") and `--infra-as-fail` counts them as failures. Our tool-call repair is not applied inside tau2;
+the "tool-call slips" column measures how often that matters.
+**Why:** answers "does the skill transfer to a public benchmark?" within the budget.
+
+## 2026-12-09 — GRPO audit: one known bug, kept for the seed runs
+**Finding (code audit):** when a turn has a "Plan:" line followed by a tool call, the chat template re-renders
+the turn with an extra "\n". GRPO therefore trains on a token the model never generated (about once per rollout), and
+vLLM's history has the same artifact for every model. Everything else checked out: adapter sync to vLLM, loss sign,
+masking, advantages, and the grader shared with eval.
+Likely real causes of GRPO ≈ SFT: low exploration after SFT, a very small total update (~4% of SFT's),
+std-normalised all-fail groups rewarding the "lesser" failure, and 18% of trajectories truncated at 16K tokens.
+**Decision:** leave the code unchanged for the GRPO seed 1–2 runs, so all three seeds measure the same method.
+Fix the bug (strip the trailing "\n" before a tool call in OpenAICompatPolicy) only in a separate "GRPO v2" experiment.
+**Alternative:** fix it now (rejected: the evals of later seeds would no longer be comparable to seed 0).

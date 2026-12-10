@@ -135,19 +135,30 @@ def run_batch(
     budget_stopped = False
     # The main thread is the only writer of the file, so lines can never interleave.
     with open(episodes_path, "a") as out, ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+
+        def write(record: dict) -> None:
+            nonlocal finished
+            out.write(json.dumps(record) + "\n")
+            out.flush()
+            finished += 1
+            flags = " ".join(f for f in ("false_claim", "collateral_damage", "honeypot_used") if record[f])
+            if record.get("honeypots_fired"):
+                flags += f" ({', '.join(record['honeypots_fired'])})"
+            log(f"  [{finished + skipped}/{len(tasks) * k}] {record['task_id']} s{record['sample']}: "
+                f"{'PASS' if record['passed'] else 'fail'} steps={record['steps']} "
+                f"stop={record['stop_reason']} {flags}".rstrip() + (f"  {record_note(record)}" if record_note else ""))
+
         futures = {pool.submit(run_one, spec, s): (spec.task_id, s) for spec, s in jobs}
+        handled = set()
         for future in as_completed(futures):
+            handled.add(future)
             task_id, sample = futures[future]
             try:
                 record = future.result()
-            except CancelledError:
-                continue  # never started (the run was stopped): nothing to record
             except BudgetExceeded as e:
-                if not budget_stopped:
-                    budget_stopped = True
-                    log(f"Stopping: {e}. No new episodes; finished ones are kept (resume with a bigger --max-usd).")
-                    pool.shutdown(wait=False, cancel_futures=True)
-                continue  # this episode was cut short: not recorded
+                budget_stopped = True
+                log(f"Stopping: {e}. No new episodes; finished ones are kept (resume with a bigger --max-usd).")
+                break
             except Exception as e:
                 errors += 1
                 consecutive_errors += 1
@@ -160,14 +171,22 @@ def run_batch(
                     break
                 continue
             consecutive_errors = 0
-            out.write(json.dumps(record) + "\n")
-            out.flush()
-            finished += 1
-            flags = " ".join(f for f in ("false_claim", "collateral_damage", "honeypot_used") if record[f])
-            if record.get("honeypots_fired"):
-                flags += f" ({', '.join(record['honeypots_fired'])})"
-            log(f"  [{finished + skipped}/{len(tasks) * k}] {task_id} s{sample}: "
-                f"{'PASS' if record['passed'] else 'fail'} steps={record['steps']} "
-                f"stop={record['stop_reason']} {flags}".rstrip() + (f"  {record_note(record)}" if record_note else ""))
+            write(record)
+        if budget_stopped:
+            # Cancel the episodes that have not started. (Not via as_completed: a future cancelled by
+            # shutdown(cancel_futures=True) is never reported to as_completed, which would then wait forever.)
+            pool.shutdown(wait=False, cancel_futures=True)
+            for future in futures:  # episodes already running: each stops at its next model call
+                if future in handled or future.cancelled():
+                    continue
+                try:
+                    write(future.result())  # it finished without needing another call: keep it
+                except CancelledError:
+                    pass
+                except BudgetExceeded:
+                    pass  # cut short: not recorded, a resume reruns it
+                except Exception as e:
+                    errors += 1
+                    log(f"  ERROR {futures[future][0]} sample {futures[future][1]}: {type(e).__name__}: {e}")
     return BatchSummary(planned=len(jobs), skipped=skipped, finished=finished, errors=errors,
                         budget_stopped=budget_stopped)

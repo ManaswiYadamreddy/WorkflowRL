@@ -99,7 +99,7 @@ waits for the end) and fails quickly; check `logs/` when something is missing.
 
 Once, on the login node (details in running_on_scc.md):
 ```bash
-cd /projectnb/cs599bg/manaswi/WorkflowRT
+cd /projectnb/cs599bg/manaswi/WorkflowRL
 bash scripts/scc_setup.sh           # uv, envs, vLLM venv, model download, tests (~15-30 min)
 ```
 
