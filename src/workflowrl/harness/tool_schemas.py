@@ -1,7 +1,7 @@
 """Tool definitions for the LLM, taken FROM the MCP server.
 
 Why not write the schemas by hand? Because then they could drift away from what an MCP client
-(Claude Desktop, Claude Code, the demo) sees. Here we start the real MCP server in memory, ask it
+(or the demo) sees. Here we start the real MCP server in memory, ask it
 `list_tools` exactly like a client would, and convert the answer to the OpenAI "function" format that
 vLLM's OpenAI-compatible server understands. So the model in training/eval and the model behind an
 MCP client see the same names, descriptions and argument schemas.

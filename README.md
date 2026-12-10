@@ -64,12 +64,9 @@ uv run python -m workflowrl.harness.run --tasks /tmp/tasks.jsonl --split train -
     --run-name oracle_demo --runs-dir /tmp/runs
 uv run python -m workflowrl.harness.report /tmp/runs/oracle_demo
 
-# serve the workspace as an MCP server over stdio (for Claude Desktop or any MCP client)
+# serve the workspace as an MCP server over stdio (works with any MCP client)
 uv run python -m workflowrl.tools.server --seed 1
 ```
-
-**Use it from Claude Desktop or Claude Code:** see [`docs/mcp_demo.md`](docs/mcp_demo.md). For Claude Code:
-`claude mcp add workflowrl -- uv --directory $PWD run python -m workflowrl.tools.server --seed 1`
 
 **Docker:** `docker build -t workflowrl .` runs the tests; `docker run --rm -i workflowrl uv run python -m workflowrl.tools.server --seed 1` serves the MCP tools.
 
@@ -83,7 +80,6 @@ inside one GPU session with NVIDIA MPS. See [`docs/running_on_scc.md`](docs/runn
 - [`docs/results.md`](docs/results.md): all result tables (pass^1, pass^4, gaps, safety, diversity ablation, scaling, tau2, serving).
 - [`docs/reward_hacking_case_study.md`](docs/reward_hacking_case_study.md): how GRPO learned to stall, how it was caught, the fix, and what remained.
 - [`docs/tau2_transfer.md`](docs/tau2_transfer.md): the tau2-bench transfer setup.
-- [`docs/mcp_demo.md`](docs/mcp_demo.md): connecting the workspace to Claude Desktop / Claude Code.
 - [`docs/decision_log.md`](docs/decision_log.md): every design decision.
 
 ## Limitations
@@ -95,5 +91,3 @@ inside one GPU session with NVIDIA MPS. See [`docs/running_on_scc.md`](docs/runn
 - **Claim check is coarse:** the grader compares the agent's success/failure claim with the graded outcome, not the ticket IDs or counts in its summary. One SFT episode passed while its summary listed a ticket it never touched, so false-claim rates may be undercounted.
 - **Tier C was evaluated, then kept private:** the 30 hand-written tasks are not in this repo, so the Tier C column cannot be reproduced from it.
 - **Single domain:** everything here is one workspace domain. Cross-domain transfer would need training on several domains.
-
-Built with Claude Code. Trained on Boston University's Shared Computing Cluster.

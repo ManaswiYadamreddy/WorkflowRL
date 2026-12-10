@@ -1,4 +1,4 @@
-"""MCP server: exposes WorkspaceTools to any MCP client (Claude Desktop, Claude Code, our harness).
+"""MCP server: exposes WorkspaceTools to any MCP client (e.g. our harness).
 
 This file is only plumbing. All tool behaviour lives in workspace.py, so training (which calls
 WorkspaceTools directly, for speed) and the MCP server can never behave differently.
