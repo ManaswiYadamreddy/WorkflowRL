@@ -37,6 +37,7 @@
 #   TAU2_SPLIT        base (114) | test (40) | train (74)             (default base)
 #   TAU2_CONCURRENCY  conversations at once                           (default 16)
 #   TAU2_AGENT_TEMPERATURE                                            (default 0.0, tau2's convention)
+#   TAU2_AGENT_MAX_TOKENS  max tokens per agent reply                 (default 4096; stops runaway repetition)
 #   TAU2_REF          tau2-bench git tag                              (default v1.0.1, the 1.x leaderboard release)
 #   TAU2_OUT          output root                                     (default $RUNS_DIR/tau2)
 #   TAU2_MAX_MODEL_LEN agent context (Qwen3-4B-2507 supports 262K)    (default 65536)
@@ -74,6 +75,7 @@ TAU2_NUM_TASKS=${TAU2_NUM_TASKS:-}
 TAU2_SPLIT=${TAU2_SPLIT:-base}
 TAU2_CONCURRENCY=${TAU2_CONCURRENCY:-16}
 TAU2_AGENT_TEMPERATURE=${TAU2_AGENT_TEMPERATURE:-0.0}
+TAU2_AGENT_MAX_TOKENS=${TAU2_AGENT_MAX_TOKENS:-4096}  # per-reply cap: greedy decoding can loop until the context is full
 TAU2_SEED=${TAU2_SEED:-300}                          # tau2's default seed
 TAU2_MAX_STEPS=${TAU2_MAX_STEPS:-200}                # tau2's default (messages, not our harness steps)
 TAU2_REF=${TAU2_REF:-v1.0.1}
@@ -190,7 +192,7 @@ else
     for name in "${TODO[@]}"; do
         out="$TAU2_OUT/$USER_TAG/$name"
         mkdir -p "$out"; out=$(realpath "$out")
-        agent_args="{\"api_base\": \"$VLLM_URL/v1\", \"api_key\": \"EMPTY\", \"temperature\": $TAU2_AGENT_TEMPERATURE}"
+        agent_args="{\"api_base\": \"$VLLM_URL/v1\", \"api_key\": \"EMPTY\", \"temperature\": $TAU2_AGENT_TEMPERATURE, \"max_tokens\": $TAU2_AGENT_MAX_TOKENS}"
         for pass in $(seq 0 "$TAU2_INFRA_RETRIES"); do
             echo "=== tau2 retail: $name, user $USER_LLM, split $TAU2_SPLIT, tasks $TASKS_LABEL, trials $TAU2_TRIALS ($(date '+%H:%M:%S')) ==="
             echo "    live log: tail -f $out/tau2.log"
