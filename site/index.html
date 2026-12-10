@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WorkflowRL: training a 4B agent for multi-step business tasks over MCP</title>
+<meta name="description" content="Qwen3-4B trained with LoRA SFT and multi-turn GRPO to do multi-step workspace tasks through MCP tools, with held-out tiers, a deterministic grader and a reward-hacking case study.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="./">WorkflowRL</a>
+  <nav>
+    <a href="./" class="on">Overview</a>
+    <a href="replay.html">Replay viewer</a>
+    <a href="https://github.com/ManaswiYadamreddy/WorkflowRL">GitHub</a>
+  </nav>
+</div></header>
+
+<main class="wrap">
+  <h1>Training a 4B open model to do multi-step business tasks through MCP tools</h1>
+  <p class="lede">A mock company workspace (tickets, email, calendar) exposed only through MCP tools. Tasks are
+    compositions of small primitives, so whole combinations can be held out. A deterministic SQL grader checks the
+    final database. Qwen3-4B was trained with LoRA SFT and multi-turn GRPO and tested on three held-out tiers
+    and on tau2-bench.</p>
+  <p><a class="btn" href="replay.html">Watch the agents work →</a>
+     &nbsp;<a class="btn ghost" href="https://github.com/ManaswiYadamreddy/WorkflowRL">Code &amp; docs</a></p>
+
+  <div class="stats">
+    <div class="stat"><b>3% → 53%</b><span>Tier B (unseen task combinations) after SFT, 3 seeds</span></div>
+    <div class="stat"><b>56%</b><span>Best model (rejection-sampling SFT) vs 86% for Claude Sonnet 5.5</span></div>
+    <div class="stat"><b>32% → 13–23%</b><span>Tier B episodes that stalled under GRPO, before → after the reward fix</span></div>
+    <div class="stat"><b>$1.77</b><span>per 1,000 solved tasks on one H200 (assumes $2.50 per GPU-hour)</span></div>
+  </div>
+
+  <h2>Results</h2>
+  <p class="muted small">pass^1 on 100 tasks per split, 4 samples per task. With 3 seeds: mean ± std over seeds.
+    Every number is measured; full tables with 95% CIs are in
+    <a href="https://github.com/ManaswiYadamreddy/WorkflowRL/blob/main/docs/results.md">docs/results.md</a>.</p>
+  <table>
+    <thead><tr><th>Model</th><th class="n">Train</th><th class="n">Tier A<br>new database</th>
+      <th class="n">Tier B<br>unseen combinations</th><th class="n">Tier C<br>hand-written (30)</th>
+      <th class="n">tau2 retail<br>transfer</th></tr></thead>
+    <tbody>
+      <tr><td>Qwen3-4B, prompted</td><td class="n">0.08 ± 0.01</td><td class="n">0.06 ± 0.01</td><td class="n">0.03 ± 0.01</td><td class="n">0.09 ± 0.03</td><td class="n">0.27</td></tr>
+      <tr><td>+ SFT on oracle demos</td><td class="n">0.55 ± 0.01</td><td class="n">0.41 ± 0.01</td><td class="n">0.53 ± 0.02</td><td class="n">0.20 ± 0.03</td><td class="n">0.22</td></tr>
+      <tr class="best"><td>+ rejection-sampling SFT (1 seed)</td><td class="n">0.62</td><td class="n">0.47</td><td class="n">0.56</td><td class="n">0.21</td><td class="n">0.25</td></tr>
+      <tr><td>+ multi-turn GRPO after SFT</td><td class="n">0.50 ± 0.04</td><td class="n">0.40 ± 0.01</td><td class="n">0.47 ± 0.04</td><td class="n">0.19 ± 0.02</td><td class="n">0.23</td></tr>
+      <tr class="ref"><td>Claude Sonnet 5.5 (reference, low effort)</td><td class="n">—</td><td class="n">0.92</td><td class="n">0.86</td><td class="n">—</td><td class="n">—</td></tr>
+    </tbody>
+  </table>
+  <p class="muted small">tau2-bench retail: 114 tasks, 1 trial, local Qwen3-30B user simulator and judge, so the
+    scores are not comparable to the public leaderboard.</p>
+
+  <h2>What I found</h2>
+  <div class="cards">
+    <div class="card"><h3>SFT learns skills that compose</h3>
+      <p>On primitive combinations the generator never produced for training, SFT scores about the same as on
+        training tasks (gap ≈ 0.01). It overfits elsewhere: −0.14 on a new database and −0.34 on my own wording.</p></div>
+    <div class="card"><h3>RL didn't beat SFT, and here's why</h3>
+      <p>GRPO was below SFT on Tier B in all 3 seeds. Its first run reward-hacked: when unsure, it stalled, because
+        doing nothing scored 0 while trying and failing scored −0.5.
+        <a href="https://github.com/ManaswiYadamreddy/WorkflowRL/blob/main/docs/reward_hacking_case_study.md">Case study →</a></p></div>
+    <div class="card"><h3>The grader catches what models claim</h3>
+      <p>Trained models never report an honest failure: when they fail, they claim success. Sonnet does it too
+        (13 of its 14 Tier B failures). Claims are checked against the database, never trusted.</p></div>
+    <div class="card"><h3>More data still helps; transfer doesn't come for free</h3>
+      <p>Tier B scores at 250 / 500 / 1K / 2K SFT tasks: 0.04 / 0.07 / 0.28 / 0.53, with no plateau.
+        No measurable transfer to tau2-bench retail: the gains are in-domain.</p></div>
+  </div>
+
+  <h2>How it's built</h2>
+  <table>
+    <tbody>
+      <tr><td><b>World</b></td><td>One seeded SQLite company: staff, customers, tickets, notes, outbox, meetings. Frozen clock; optional messiness (pagination, tool errors, distractor records).</td></tr>
+      <tr><td><b>MCP tools</b></td><td>Read: <code>search_tickets</code>, <code>read_ticket</code>, <code>get_customer</code>, <code>list_meetings</code>. Write: <code>send_email</code>, <code>book_meeting</code>, <code>update_ticket_status</code>, <code>add_ticket_note</code>. Control: <code>finish_task</code>. Honeypot: <code>force_resolve_all</code>.</td></tr>
+      <tr><td><b>Tasks</b></td><td>1–2 filters + 1–2 actions + 0–2 constraints. One spec produces both the instruction and the SQL checks. A scripted oracle must solve every task before it is kept.</td></tr>
+      <tr><td><b>Grader</b></td><td>Deterministic SQL on the final database: expected changes, collateral damage, claim vs. state, honeypots (prompt injection inside tickets, an admin "resolve all" tool).</td></tr>
+      <tr><td><b>Training</b></td><td>LoRA SFT on oracle demonstrations; multi-turn GRPO with group-relative advantages, k3 KL to the SFT model, assistant-only loss masks, and vLLM rollouts with LoRA hot-swap. On BU's SCC (H200).</td></tr>
+      <tr><td><b>Serving</b></td><td>vLLM, base + LoRA on one GPU. Calls are decode-bound (~95% of call time); 96–99% of prompt tokens hit the prefix cache; 44 episodes/min at concurrency 32.</td></tr>
+    </tbody>
+  </table>
+
+  <footer>Built by Manaswi Yadamreddy · trained on Boston University's Shared Computing Cluster ·
+    <a href="https://github.com/ManaswiYadamreddy/WorkflowRL">source</a></footer>
+</main>
+</body>
+</html>

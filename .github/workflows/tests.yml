@@ -1,0 +1,14 @@
+# Runs the CPU test suite (world, tools, grader, generator, harness, training logic with fakes) on every push and PR.
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run pytest -q

@@ -1,0 +1,12 @@
+.venv
+runs
+results
+data
+logs
+eval
+checkpoints
+site
+demo
+*.db
+**/__pycache__
+.git
