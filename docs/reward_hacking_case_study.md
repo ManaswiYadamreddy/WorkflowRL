@@ -49,7 +49,7 @@ also carried more tokens, so they had more weight in the token-mean loss.
 
 ## 3. How it was caught
 
-- **Not by the reward curve.** Mean training reward looked reasonable: stalling *raised* reward compared with trying and failing.
+- **Not by the reward curve.** Mean training reward drifted down (+0.136 over iterations 0–9 → +0.011 over 90–99) without pointing at the cause: per episode, stalling (0) still scored above a false claim (−0.5), so the curve showed *that* something was wrong but not *what*.
 - **It was caught by trajectory statistics on the eval runs:**
   - why each episode stopped (`stop_reason = max_steps`);
   - how many write calls it made;
@@ -114,7 +114,7 @@ Four reasons, based on the numbers above and the GRPO audit (Dec 9):
 ## 8. Summary: did it reward-hack, and how was it caught?
 
 > Yes. GRPO learned to stall: when unsure, it kept reading until the step limit, because an unfinished episode scored 0
-> while trying and failing scored −0.5 for a false claim. The reward curve looked fine. I caught it from per-episode
+> while trying and failing scored −0.5 for a false claim. The reward curve only drifted down slowly, which didn't say why. I caught it from per-episode
 > stop reasons and step counts: stalls went from 0% to 32% and steps doubled. I made a stall cost the same as a lie
 > (−0.5, so the next loophole, falsely claiming success, doesn't become attractive) and capped training rollouts at 35 steps.
 > Stalls dropped from about 25% to under 11% in-distribution, but stayed at 13–23% on held-out combinations, so

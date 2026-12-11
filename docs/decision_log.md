@@ -316,7 +316,7 @@ Format: date · decision · alternatives considered · why
   called `finish_task`; 128 hit `max_steps`; mean steps 40 vs 19 for SFT. Cause: `RewardConfig.unfinished` defaulted to 0.0,
   so stalling scored 0, while trying and failing could score −0.5 (false claim) or −0.25 (collateral). Doing nothing was the
   safest bet whenever the model was unsure.
-- **How it was caught:** not by the reward curve (which looks fine) but by trajectory statistics on the eval runs: episodes
+- **How it was caught:** not by the reward curve (which only drifted down, +0.136 → +0.011 mean reward over the first vs last 10 iterations, without showing why) but by trajectory statistics on the eval runs: episodes
   with zero write calls, no `finish_task` claim and `stop_reason = max_steps`, plus the jump in mean steps.
 - **Fix (plumbing):** `grpo.py --unfinished-penalty` (default 0.0 = old behaviour) goes into the `RewardConfig` for
   rollouts and is recorded in `run_config.json`; `scripts/jobs/grpo.sh` reads `UNFINISHED_PENALTY`; `scc_env.sh` sets
